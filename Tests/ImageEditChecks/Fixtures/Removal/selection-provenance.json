@@ -1,0 +1,17 @@
+{
+  "catBounds": [
+    90,
+    639,
+    395,
+    213
+  ],
+  "catSelection": "Production ImageObjectSelection.select at normalized (0.28, 0.72)",
+  "teapotBounds": [
+    301,
+    438,
+    423,
+    308
+  ],
+  "teapotSilhouette": "Production ImageObjectSelection.select at normalized (0.50, 0.60)",
+  "teapotVerificationMask": "Actual user selection, reconstructed from the recorded selection rectangle [0.26, 0.40, 0.86, 0.81] with exact ImageEditSession.stroke rectangle coordinates and inside feathering. The other recorded mask was the expanded effectiveMask, not the verifier userSelection."
+}

@@ -1,14 +1,13 @@
 import SwiftUI
 import AppKit
 
-/// LoRA Training tab. Chunk 1 = the foundation screen: lists Workshops (reusable
-/// training concepts) and the runs forged from them. Image import, captioning, the
-/// params form, the live run and checkpoint review land in later chunks.
+/// LoRA Training tab: lists Workshops (reusable training concepts) and the runs forged
+/// from them; selecting a workshop swaps in its editor.
 struct TrainingView: View {
     @Bindable var vm: TrainingViewModel
 
-    /// Workshop awaiting a delete confirmation (mirrors RunView's checkpoint-delete precedent) —
-    /// deleting cascades to EVERY run forged from it, so it must never be a single misclick.
+    /// Workshop awaiting a delete confirmation — deleting cascades to EVERY run forged from it,
+    /// so it must never be a single misclick.
     @State private var pendingWorkshopDelete: Workshop?
 
     var body: some View {
@@ -25,33 +24,28 @@ struct TrainingView: View {
     private var listView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                // ── Header + primary action ──
                 HStack(spacing: 12) {
-                    SectionTitle(text: "LoRA Training")
+                    SectionTitle(text: L10n.tr("LoRA Training"))
                     Spacer()
                     Button { vm.newWorkshop() } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "plus")
-                            Text("New Workshop")
+                            Text(L10n.tr("New Workshop"))
                         }
                     }
                     .buttonStyle(FxSecondaryButtonStyle(height: 32, accentText: true))
                 }
 
-                // ── Explanation ──
-                Text("Train your own LoRA adapter on a set of your images. A Workshop holds a concept — your photos, a trigger word and a description; from it you forge trainings that produce an adapter you can use in Generate.")
+                Text(L10n.tr("Train your own LoRA adapter on a set of your images. A Workshop holds a concept — your photos, a trigger word and a description; from it you forge trainings that produce an adapter you can use in Generate."))
                     .font(.fx(12)).foregroundStyle(Color.fxText3)
                     .fixedSize(horizontal: false, vertical: true).lineSpacing(2)
                     .frame(maxWidth: 640, alignment: .leading)
                     .padding(.top, 8).padding(.bottom, 18)
 
-                // ── Queue (auto-chained trainings) ──
                 queueBanner
 
-                // ── Trainings (their home — flat list across all workshops) ──
                 allTrainingsSection
 
-                // ── Workshops ──
                 if vm.workshops.isEmpty {
                     emptyState
                 } else {
@@ -62,7 +56,6 @@ struct TrainingView: View {
                     }
                 }
 
-                // ── Outcome line ──
                 if let msg = vm.lastAction {
                     Text(msg.text)
                         .font(.fx(11))
@@ -73,7 +66,7 @@ struct TrainingView: View {
             .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Color.fxBg)
+        .fxPageBackground()
         .sheet(item: Binding(get: { vm.presentedRunID.map { RunRef(id: $0) } },
                              set: { vm.presentedRunID = $0?.id })) { ref in
             RunView(vm: vm, runID: ref.id, onClose: { vm.presentedRunID = nil })
@@ -84,22 +77,22 @@ struct TrainingView: View {
                              prefillParams: pf.params, prefillName: pf.suggestedName,
                              onClose: { vm.forgePrefill = nil })
         }
-        // Workshop delete confirmation (RunView's checkpoint-delete precedent): spell out the
-        // cascade — the images AND every training forged from this concept go with it.
-        .confirmationDialog("Delete “\(pendingWorkshopDelete?.name ?? "")”?",
+        // Workshop delete confirmation: spell out the cascade — the images AND every training
+        // forged from this concept go with it.
+        .confirmationDialog(L10n.tr("Delete “\(pendingWorkshopDelete?.name ?? "")”?"),
                             isPresented: Binding(get: { pendingWorkshopDelete != nil },
                                                  set: { if !$0 { pendingWorkshopDelete = nil } }),
                             titleVisibility: .visible) {
-            Button("Delete workshop and trainings", role: .destructive) {
+            Button(L10n.tr("Delete workshop and trainings"), role: .destructive) {
                 if let w = pendingWorkshopDelete { vm.deleteWorkshop(w) }
                 pendingWorkshopDelete = nil
             }
-            Button("Cancel", role: .cancel) { pendingWorkshopDelete = nil }
+            Button(L10n.tr("Cancel"), role: .cancel) { pendingWorkshopDelete = nil }
         } message: {
             if let w = pendingWorkshopDelete {
                 let rs = vm.runs(for: w)
                 let cps = rs.reduce(0) { $0 + $1.runtime.checkpoints.count }
-                Text("Its \(w.images.count) image\(w.images.count == 1 ? "" : "s"), \(rs.count) training\(rs.count == 1 ? "" : "s") and \(cps) checkpoint\(cps == 1 ? "" : "s") are removed permanently. Published LoRAs stay in your library.")
+                Text(L10n.tr("These workshop files are removed permanently.\nImages: \(w.images.count)\nTraining runs: \(rs.count)\nCheckpoints: \(cps)\nPublished LoRAs stay in your library."))
             }
         }
     }
@@ -108,9 +101,9 @@ struct TrainingView: View {
 
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("No workshops yet")
+            Text(L10n.tr("No workshops yet"))
                 .font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxText2)
-            Text("Create a workshop to start training a LoRA.")
+            Text(L10n.tr("Create a workshop to start training a LoRA."))
                 .font(.fx(12)).foregroundStyle(Color.fxText3)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -123,25 +116,25 @@ struct TrainingView: View {
         // Renders the FULL queue — trainings AND caption jobs — with full-queue positions, so the
         // numbers here always match the "queued #N" chips and the sidebar badge. Also shows the
         // RUNNING caption job (it left the queue when it started); without that row a 30–60 min
-        // VLM batch made the Training root look completely idle.
+        // VLM batch would make the Training root look completely idle.
         if !vm.queue.isEmpty || vm.captioning {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: "rectangle.stack").font(.system(size: 12)).foregroundStyle(Color.fxAccent)
-                    Text("Up next").font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxText2)
+                    Text(L10n.tr("Up next")).font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxText2)
                     if !vm.queue.isEmpty {
-                        Text("\(vm.queue.count) queued").font(.fxMono(10)).foregroundStyle(Color.fxText3)
+                        Text(L10n.tr("\(vm.queue.count) queued")).font(.fxMono(10)).foregroundStyle(Color.fxText3)
                     }
                     Spacer()
                     if !vm.queue.isEmpty {
-                        Button { vm.clearQueue() } label: { Text("Clear queue") }
+                        Button { vm.clearQueue() } label: { Text(L10n.tr("Clear queue")) }
                             .buttonStyle(FxGhostButtonStyle(height: 26))
-                            .help("Remove every queued item — trainings and caption jobs (the running one keeps going)")
+                            .help(L10n.tr("Remove every queued item — trainings and caption jobs (the running one keeps going)"))
                     }
                 }
                 if vm.captioning { runningCaptionRow }
                 if !vm.queue.isEmpty {
-                    Text("These start automatically, one after another, when the current work finishes.")
+                    Text(L10n.tr("These start automatically, one after another, when the current work finishes."))
                         .font(.fx(11)).foregroundStyle(Color.fxText3)
                     VStack(spacing: 6) {
                         ForEach(Array(vm.queue.enumerated()), id: \.element.id) { idx, item in
@@ -166,7 +159,7 @@ struct TrainingView: View {
                     Button { vm.presentRun(run.id) } label: {
                         HStack(spacing: 8) {
                             Text(run.name).font(.fxMono(12)).foregroundStyle(Color.fxText).lineLimit(1)
-                            Text("· \(run.tier.shortName) · \(run.params.maxSteps) steps")
+                            Text(L10n.tr("· \(run.tier.shortName) · \(run.params.maxSteps) steps"))
                                 .font(.fxMono(10)).foregroundStyle(Color.fxText3).lineLimit(1)
                             Spacer(minLength: 8)
                         }
@@ -174,22 +167,22 @@ struct TrainingView: View {
                     }
                     .buttonStyle(.plain)
                 } else {
-                    Text("Deleted training").font(.fxMono(12)).foregroundStyle(Color.fxText3)
+                    Text(L10n.tr("Deleted training")).font(.fxMono(12)).foregroundStyle(Color.fxText3)
                     Spacer(minLength: 8)
                 }
             case .caption(_, let workshopID, let onlyMissing):
-                let name = vm.workshops.first { $0.id == workshopID }?.name ?? "deleted workshop"
+                let name = vm.workshops.first { $0.id == workshopID }?.name ?? L10n.tr("deleted workshop")
                 HStack(spacing: 8) {
                     Image(systemName: "sparkles").font(.system(size: 10)).foregroundStyle(Color.fxAccent)
-                    Text("Caption job · \(name)").font(.fxMono(12)).foregroundStyle(Color.fxText).lineLimit(1)
-                    Text(onlyMissing ? "· missing captions only" : "· all images")
+                    Text(L10n.tr("Caption job · \(name)")).font(.fxMono(12)).foregroundStyle(Color.fxText).lineLimit(1)
+                    Text(onlyMissing ? L10n.tr("· missing captions only") : L10n.tr("· all images"))
                         .font(.fxMono(10)).foregroundStyle(Color.fxText3).lineLimit(1)
                     Spacer(minLength: 8)
                 }
             }
             Button { vm.dequeue(item.id) } label: { Image(systemName: "xmark").font(.system(size: 10)) }
                 .buttonStyle(.plain).foregroundStyle(Color.fxText3)
-                .help("Remove this item from the queue")
+                .help(L10n.tr("Remove this item from the queue"))
         }
         .padding(.vertical, 7).padding(.horizontal, 11)
         .background(Color.fxInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -198,15 +191,17 @@ struct TrainingView: View {
 
     /// Live strip for the RUNNING caption job — the only root-level sign a VLM batch is churning.
     private var runningCaptionRow: some View {
-        let name = vm.captioningWorkshopID.flatMap { id in vm.workshops.first { $0.id == id }?.name } ?? "workshop"
+        let name = vm.captioningWorkshopID.flatMap { id in vm.workshops.first { $0.id == id }?.name } ?? L10n.tr("workshop")
         return HStack(spacing: 10) {
             FxDot(tone: .amber, live: true, size: 7)
-            Text("Auto-captioning “\(name)”\(vm.captionTotal > 0 ? " — \(vm.captionDone)/\(vm.captionTotal)" : "")")
+            Text((vm.captionTotal > 0
+                ? L10n.tr("Auto-captioning “\(name)” — \(vm.captionDone)/\(vm.captionTotal)")
+                : L10n.tr("Auto-captioning “\(name)”")))
                 .font(.fxMono(11)).foregroundStyle(Color.fxText2).lineLimit(1)
             Spacer()
-            Button("Cancel") { vm.cancelCaptioning() }
+            Button(L10n.tr("Cancel")) { vm.cancelCaptioning() }
                 .buttonStyle(FxGhostButtonStyle(height: 26))
-                .help("Stop after the current image — captions already made are kept")
+                .help(L10n.tr("Stop after the current image — captions already made are kept"))
         }
         .padding(.vertical, 7).padding(.horizontal, 11)
         .background(Color.fxInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -220,7 +215,7 @@ struct TrainingView: View {
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Button { vm.openWorkshop(workshop) } label: {
-                    Text(workshop.name.isEmpty ? "Untitled" : workshop.name)
+                    Text(workshop.name.isEmpty ? L10n.tr("Untitled") : workshop.name)
                         .font(.fx(14, weight: .semibold)).foregroundStyle(Color.fxText)
                 }
                 .buttonStyle(.plain)
@@ -228,10 +223,10 @@ struct TrainingView: View {
                     .font(.fxMono(10)).tracking(0.5).foregroundStyle(Color.fxAccent)
                 Spacer()
                 Button { vm.openWorkshop(workshop) } label: {
-                    HStack(spacing: 5) { Text("Open"); Image(systemName: "chevron.right").font(.system(size: 10)) }
+                    HStack(spacing: 5) { Text(L10n.tr("Open")); Image(systemName: "chevron.right").font(.system(size: 10)) }
                 }
                 .buttonStyle(FxGhostButtonStyle(height: 26, accentText: true))
-                .help("Open this workshop to edit images, captions and the trigger word")
+                .help(L10n.tr("Open this workshop to edit images, captions and the trigger word"))
                 // Confirmation-gated (the VM refuses a busy delete too — this is the visible
                 // half): the cascade removes every forged run's files, and doing that under a
                 // LIVE training would yank the engine's output dir mid-write.
@@ -243,14 +238,18 @@ struct TrainingView: View {
                 .disabled(vm.workshopIsBusy(workshop))
                 .opacity(vm.workshopIsBusy(workshop) ? 0.4 : 1)
                 .help(vm.workshopIsBusy(workshop)
-                      ? "Stop the training (or cancel the caption job) first"
-                      : "Delete this workshop and its trainings")
+                      ? L10n.tr("Stop the training (or cancel the caption job) first")
+                      : L10n.tr("Delete this workshop and its trainings"))
             }
 
             HStack(spacing: 14) {
-                metaItem(icon: "photo.stack", text: "\(workshop.images.count) image\(workshop.images.count == 1 ? "" : "s")")
-                metaItem(icon: "tag", text: workshop.triggerWord.isEmpty ? "no trigger" : workshop.triggerWord)
-                metaItem(icon: "rectangle.stack", text: "\(runs.count) training\(runs.count == 1 ? "" : "s")")
+                metaItem(icon: "photo.stack", text: (workshop.images.count == 1
+                    ? L10n.tr("\(workshop.images.count) image")
+                    : L10n.tr("\(workshop.images.count) images")))
+                metaItem(icon: "tag", text: workshop.triggerWord.isEmpty ? L10n.tr("no trigger") : workshop.triggerWord)
+                metaItem(icon: "rectangle.stack", text: (runs.count == 1
+                    ? L10n.tr("\(runs.count) training")
+                    : L10n.tr("\(runs.count) trainings")))
             }
             // Trainings themselves live in the top-level "Trainings" section (their home) — the card
             // stays about the concept/dataset so there's exactly one place to find and resume a run.
@@ -273,11 +272,11 @@ struct TrainingView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "graduationcap").font(.system(size: 12)).foregroundStyle(Color.fxAccent)
-                    Text("Trainings").font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxText2)
+                    Text(L10n.tr("Trainings")).font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxText2)
                     Text("\(all.count)").font(.fxMono(10)).foregroundStyle(Color.fxText3)
                     Spacer()
                 }
-                Text("Every training you've created. Click one to open its live monitor — start it, watch progress, or review and publish checkpoints.")
+                Text(L10n.tr("Every training you've created. Click one to open its live monitor — start it, watch progress, or review and publish checkpoints."))
                     .font(.fx(11)).foregroundStyle(Color.fxText3)
                 VStack(spacing: 8) {
                     ForEach(all) { run in trainingRow(run) }
@@ -296,22 +295,22 @@ struct TrainingView: View {
             // Whole left region opens the live monitor.
             Button { vm.presentRun(run.id) } label: {
                 HStack(spacing: 10) {
-                    FxDot(tone: tone(for: run.status), live: run.status.isActive, size: 7)
+                    FxDot(tone: run.status.tone, live: run.status.isActive, size: 7)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 8) {
                             Text(run.name).font(.fxMono(12)).foregroundStyle(Color.fxText).lineLimit(1)
                             Text(run.status.label).font(.fxMono(10)).foregroundStyle(Color.fxText3)
-                            if let pos = vm.queuePosition(of: run.id) { queuedChip(pos) }
+                            if let pos = vm.queuePosition(of: run.id) { TrainingQueuedChip(position: pos) }
                             if run.status.isActive || run.status == .completed {
                                 Text("\(run.runtime.currentStep)/\(run.runtime.totalSteps)")
                                     .font(.fxMono(10)).foregroundStyle(Color.fxText3)
                             }
                         }
-                        Text("\(workshopName) · \(run.tier.shortName) · \(run.params.maxSteps) steps · \(run.params.maxResolution)px")
+                        Text(L10n.tr("\(workshopName) · \(run.tier.shortName) · \(run.params.maxSteps) steps · \(run.params.maxResolution)px"))
                             .font(.fxMono(9.5)).foregroundStyle(Color.fxText3).lineLimit(1)
                         // Terminal outcome — runtime.message carries the failure reason / stop
-                        // summary / "Interrupted — open it to resume.", persisted but previously
-                        // rendered nowhere: a Failed run showed no WHY anywhere.
+                        // summary / "Interrupted — open it to resume.", so a Failed run shows
+                        // WHY right in the list.
                         // Queued runs excluded — their park message ("Queued — starts when the
                         // engine frees up.") would render as red failure text; the chip covers it.
                         if !isActive, vm.queuePosition(of: run.id) == nil,
@@ -328,14 +327,14 @@ struct TrainingView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            runOpenButton(run)
+            TrainingRunOpenButton(vm: vm, run: run)
             Button(role: .destructive) { vm.deleteRun(run) } label: {
                 Image(systemName: "trash").font(.system(size: 11))
             }
             .buttonStyle(.plain).foregroundStyle(Color.fxText3)
-            .disabled(isActive)
-            .opacity(isActive ? 0.4 : 1)
-            .help(isActive ? "Stop the training first" : "Delete this training")
+            .disabled(isActive || vm.finalizingRunID == run.id)
+            .opacity(isActive || vm.finalizingRunID == run.id ? 0.4 : 1)
+            .help(isActive ? L10n.tr("Stop the training first") : L10n.tr("Delete this training"))
         }
         .padding(.vertical, 8).padding(.horizontal, 12)
         .background(Color.fxInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -345,35 +344,9 @@ struct TrainingView: View {
             Button {
                 vm.duplicateAsDraft(run)
             } label: {
-                Label("Duplicate as new draft", systemImage: "plus.square.on.square")
+                Label(L10n.tr("Duplicate as new draft"), systemImage: "plus.square.on.square")
             }
             .disabled(!vm.canDuplicate(run))
-        }
-    }
-
-    /// Small "queued #N" pill shown on a run that's waiting in the auto-chain queue.
-    private func queuedChip(_ pos: Int) -> some View {
-        Text("queued #\(pos)")
-            .font(.fxMono(9.5)).foregroundStyle(Color.fxAccent)
-            .padding(.vertical, 2).padding(.horizontal, 6)
-            .background(Color.fxAccentSoft, in: Capsule())
-    }
-
-    /// A clear affordance in place of the old bare chevron: "▶ Start" for a Draft, "Open ›" otherwise.
-    /// Both open the live monitor — the actual (gated) Start button lives there.
-    @ViewBuilder private func runOpenButton(_ run: TrainingRun) -> some View {
-        if run.status == .draft {
-            Button { vm.presentRun(run.id) } label: {
-                HStack(spacing: 5) { Image(systemName: "play.fill").font(.system(size: 9)); Text("Start") }
-            }
-            .buttonStyle(FxSecondaryButtonStyle(height: 26, accentText: true))
-            .help("Open to start this training")
-        } else {
-            Button { vm.presentRun(run.id) } label: {
-                HStack(spacing: 5) { Text("Open"); Image(systemName: "chevron.right").font(.system(size: 9)) }
-            }
-            .buttonStyle(FxGhostButtonStyle(height: 26, accentText: true))
-            .help(run.status.isActive ? "Open the live monitor" : "Open this training")
         }
     }
 
@@ -383,13 +356,51 @@ struct TrainingView: View {
             Text(text).font(.fxMono(11)).foregroundStyle(Color.fxText2).lineLimit(1)
         }
     }
+}
 
-    private func tone(for status: TrainingRunStatus) -> FxTone {
-        switch status {
+extension TrainingRunStatus {
+    /// Status-dot tone shared by the run lists and the run monitor.
+    var tone: FxTone {
+        switch self {
         case .training, .preparing, .loadingModel: return .amber
         case .completed, .published:               return .ok
         case .failed, .cancelled:                  return .danger
         default:                                   return .idle
+        }
+    }
+}
+
+/// Small "queued #N" pill shown on a run that's waiting in the auto-chain queue.
+struct TrainingQueuedChip: View {
+    let position: Int
+
+    var body: some View {
+        Text(L10n.tr("queued #\(position)"))
+            .font(.fxMono(9.5)).foregroundStyle(Color.fxAccent)
+            .padding(.vertical, 2).padding(.horizontal, 6)
+            .background(Color.fxAccentSoft, in: Capsule())
+    }
+}
+
+/// Row action: "▶ Start" for a Draft, "Open ›" otherwise.
+/// Both open the live monitor — the actual (gated) Start button lives there.
+struct TrainingRunOpenButton: View {
+    let vm: TrainingViewModel
+    let run: TrainingRun
+
+    var body: some View {
+        if run.status == .draft {
+            Button { vm.presentRun(run.id) } label: {
+                HStack(spacing: 5) { Image(systemName: "play.fill").font(.system(size: 9)); Text(L10n.tr("Start")) }
+            }
+            .buttonStyle(FxSecondaryButtonStyle(height: 26, accentText: true))
+            .help(L10n.tr("Open to start this training"))
+        } else {
+            Button { vm.presentRun(run.id) } label: {
+                HStack(spacing: 5) { Text(L10n.tr("Open")); Image(systemName: "chevron.right").font(.system(size: 9)) }
+            }
+            .buttonStyle(FxGhostButtonStyle(height: 26, accentText: true))
+            .help(run.status.isActive ? L10n.tr("Open the live monitor") : L10n.tr("Open this training"))
         }
     }
 }

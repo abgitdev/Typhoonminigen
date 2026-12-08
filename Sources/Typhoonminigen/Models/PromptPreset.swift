@@ -1,24 +1,21 @@
 import Foundation
 
-/// One clickable prompt modifier. `label` is the short chip text; `phrase` is the
-/// natural-language fragment appended to the prompt (FLUX.2/Klein wants descriptive
-/// phrases, NOT bare keyword tags or SD weight syntax — verified against BFL guidance).
-/// Honesty badge shown on a chip/recipe/studio. green = Klein nails it; yellow = a believable
-/// IMAGE but not an exportable asset / not consistent / not real-3D (carries a `note`); red is a
-/// trap that is NOT shipped as a chip (it lives only in the red panel).
+/// Honesty badge shown on a recipe/studio. green = Klein nails it; yellow = a believable
+/// IMAGE but not an exportable asset / not consistent / not real-3D; red is a trap that is
+/// NOT shipped (it lives only in the red panel).
 enum PresetBadge: String, Codable, Sendable {
     case green, yellow, red
 }
 
+/// One clickable prompt modifier. `label` is the short chip text; `phrase` is the
+/// natural-language fragment appended to the prompt (FLUX.2/Klein wants descriptive
+/// phrases, NOT bare keyword tags or SD weight syntax — verified against BFL guidance).
 struct PromptPreset: Identifiable, Hashable, Sendable {
     let id: String
     let label: String
     let phrase: String
-    var badge: PresetBadge = .green
-    /// Short honesty/limit line for 🟡 chips (e.g. "a flat raster image, not a real SVG"). nil = none.
-    var note: String? = nil
 
-    // Identity is the id only — adding badge/note must not change equality/hashing semantics.
+    // Identity is the id only.
     static func == (a: PromptPreset, b: PromptPreset) -> Bool { a.id == b.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
@@ -30,7 +27,6 @@ struct PresetBundle: Identifiable, Sendable {
     let id: String
     let label: String
     let chipIDs: [String]
-    var note: String? = nil
 }
 
 /// Top-level section headers shown in the Presets card. Declaration order = on-screen
@@ -46,10 +42,10 @@ enum PromptPresetGroup: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .scene:       return "Scene"
-        case .composition: return "Composition"
-        case .look:        return "Look"
-        case .subject:     return "Subject"
+        case .scene:       return L10n.tr("Scene")
+        case .composition: return L10n.tr("Composition")
+        case .look:        return L10n.tr("Look")
+        case .subject:     return L10n.tr("Subject")
         }
     }
 
@@ -82,17 +78,17 @@ enum PromptPresetCategory: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .pose:        return "Pose"
-        case .expression:  return "Expression"
-        case .placement:   return "Object & placement"
-        case .framing:     return "Framing"
-        case .layout:      return "Layout"
-        case .angle:       return "Angle"
-        case .lens:        return "Lens & focus"
-        case .environment: return "Environment"
-        case .lighting:    return "Lighting"
-        case .style:       return "Style"
-        case .color:       return "Color & film"   // title only — rawValue "color" is persisted in custom chips
+        case .pose:        return L10n.tr("Pose")
+        case .expression:  return L10n.tr("Expression")
+        case .placement:   return L10n.tr("Object & placement")
+        case .framing:     return L10n.tr("Framing")
+        case .layout:      return L10n.tr("Layout")
+        case .angle:       return L10n.tr("Angle")
+        case .lens:        return L10n.tr("Lens & focus")
+        case .environment: return L10n.tr("Environment")
+        case .lighting:    return L10n.tr("Lighting")
+        case .style:       return L10n.tr("Style")
+        case .color:       return L10n.tr("Color & film")   // title only — rawValue "color" is persisted in custom chips
         }
     }
 
@@ -119,19 +115,15 @@ enum PromptPresetCategory: String, CaseIterable, Identifiable, Sendable {
 }
 
 enum PromptPresets {
-    /// Curated, verified vocab (BFL docs + skills repo + Klein-validated; 77 chips after
-    /// the 2026-06 reform + studio pack — everything dropped returns in seconds via custom chips).
+    /// Built-in chips for a category, followed by the Library and 2.0-rebuild chips.
     /// Phrases are English — the known-good vocabulary is English and the model is
     /// English-caption-trained; the user can still type the subject in any language.
-    /// Built-in + generated Library chips for a category (the Library 171 + the 2.0-rebuild 98 are appended).
     static func presets(for category: PromptPresetCategory) -> [PromptPreset] {
         builtinPresets(for: category) + PromptPresetLibrary.newChips(for: category) + PromptPresetLibrary.rebuildChips(for: category)
     }
 
     static func builtinPresets(for category: PromptPresetCategory) -> [PromptPreset] {
         switch category {
-
-        // ── SUBJECT ───────────────────────────────────────────────────────
         case .pose:
             return [
                 .init(id: "pose.contrapposto", label: "contrapposto",         phrase: "standing in a contrapposto pose, weight shifted onto one leg"),
@@ -159,7 +151,6 @@ enum PromptPresets {
                 .init(id: "obj.grouped",   label: "grouped",       phrase: "several items arranged together in a neat composition"),
             ]
 
-        // ── COMPOSITION ───────────────────────────────────────────────────
         case .framing:
             return [
                 .init(id: "frame.xclose",  label: "extreme close-up", phrase: "extreme close-up, tightly cropped"),
@@ -190,10 +181,9 @@ enum PromptPresets {
                 .init(id: "lens.24mm",      label: "24mm wide",      phrase: "shot on a 24mm wide-angle lens, expansive view, exaggerated perspective"),
                 .init(id: "lens.macro",     label: "macro",          phrase: "extreme macro photograph, fine surface detail, very shallow focus plane"),
                 .init(id: "lens.deep",      label: "deep focus",     phrase: "deep focus at f/8, everything sharp from front to back"),
-                .init(id: "lens.medformat", label: "medium format",  phrase: "shot on a Hasselblad medium-format camera, ultra-fine detail"),
+                .init(id: "lens.medformat", label: "medium format",  phrase: "shot on a medium-format camera, ultra-fine detail"),
             ]
 
-        // ── SCENE ─────────────────────────────────────────────────────────
         case .environment:
             return [
                 .init(id: "env.studio",     label: "studio",          phrase: "in a photography studio against a clean white seamless backdrop"),
@@ -228,7 +218,6 @@ enum PromptPresets {
                 .init(id: "light.gelled",     label: "gelled duo",       phrase: "saturated red light on one side and blue light on the other, bold color-split editorial lighting with a magenta blend where they meet"),
             ]
 
-        // ── LOOK ──────────────────────────────────────────────────────────
         case .style:
             return [
                 .init(id: "style.cinematic",   label: "cinematic",    phrase: "cinematic film still, dramatic movie lighting"),
@@ -246,7 +235,7 @@ enum PromptPresets {
                 .init(id: "color.muted",      label: "muted",         phrase: "muted, desaturated color palette"),
                 .init(id: "color.pastel",     label: "pastel",        phrase: "soft pastel color palette"),
                 .init(id: "color.bw",         label: "black & white", phrase: "high-contrast black and white, deep blacks, bright highlights"),
-                .init(id: "color.portra",     label: "Kodak Portra",  phrase: "shot on Kodak Portra 400 film, soft warm skin tones, fine grain"),
+                .init(id: "color.portra",     label: "warm color film",  phrase: "shot on warm color-negative film, soft warm skin tones, fine grain"),
             ]
         }
     }
@@ -322,6 +311,6 @@ enum PromptPresets {
             presets(for: category).contains { $0.id == id }
         }
     }
-    // NB: assembling selected phrases lives in `PresetCatalog.suffix(for:)` — it includes the
-    // user's CUSTOM chips. A duplicate built-ins-only `suffix` here used to silently drop them.
+    // Assembling selected phrases lives in `PresetCatalog.suffix(for:)`, which also includes the
+    // user's custom chips; a built-ins-only variant here would drop them.
 }

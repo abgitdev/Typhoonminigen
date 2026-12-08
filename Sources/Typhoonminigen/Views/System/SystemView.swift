@@ -7,45 +7,55 @@ struct SystemView: View {
     @State private var updateCheckEnabled = UpdateService.isEnabled
     @State private var confirmRemoveAll = false
 
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 4)
+    private let columns = [GridItem(.adaptive(minimum: 190), spacing: 12)]
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 header
+                AppearanceSettingsView(appearance: .shared)
+                LanguageSettingsView(preferences: L10n.preferences)
 
                 let s = vm.telemetry.snapshot
                 LazyVGrid(columns: columns, spacing: 12) {
                     SysStat(icon: "cpu", name: "CPU",
                             big: "\(Int(s.cpuPercent.rounded()))%",
-                            sub: "\(s.cpuCoreCount) cores",
+                            sub: L10n.tr("\(s.cpuCoreCount) cores"),
                             spark: vm.telemetry.cpuHistory, sparkColor: .fxAccent)
-                        .help("Processor load right now — the sparkline shows recent history.")
-                    SysStat(icon: "memorychip", name: "App memory",
-                            big: ByteFormat.string(s.appFootprintBytes),
-                            sub: "of \(ByteFormat.string(s.systemTotalBytes))",
+                        .help(L10n.tr("Processor load right now — the sparkline shows recent history."))
+                    SysStat(icon: "memorychip", name: L10n.tr("App memory"),
+                            big: s.appFootprintBytes > 0 ? ByteFormat.memory(s.appFootprintBytes, locale: L10n.locale) : L10n.tr("Unavailable"),
+                            sub: L10n.tr("\(ByteFormat.memory(s.systemTotalBytes, locale: L10n.locale)) installed"),
                             spark: vm.telemetry.appMemHistory, sparkColor: .fxOk,
-                            meter: fraction(Double(s.appFootprintBytes), Double(s.systemTotalBytes)), meterOk: true)
-                        .help("RAM this app holds right now, out of total installed. A brief spike at the end of each render is normal.")
+                            meter: Meter.fraction(Double(s.appFootprintBytes), Double(s.systemTotalBytes)), meterOk: true)
+                        .help(L10n.tr("Measured process footprint, including model tensors and other app memory. Installed RAM is shared with macOS and other apps; it is not free memory."))
                     SysStat(icon: "cpu.fill", name: "GPU",
                             big: s.gpuName,
-                            sub: s.gpuCoreCount > 0 ? "\(s.gpuCoreCount) cores · Metal" : "Metal",
+                            sub: s.gpuCoreCount > 0 ? L10n.tr("\(s.gpuCoreCount) cores · Metal") : "Metal",
                             spark: vm.telemetry.gpuHistory, sparkColor: .fxAccent,
                             liveDot: true)
-                        .help("The Apple GPU that renders images via Metal — utilization history in the sparkline.")
-                    SysStat(icon: "bolt.fill", name: "MLX active",
-                            big: ByteFormat.string(s.mlxActiveBytes),
-                            sub: "peak \(ByteFormat.string(s.mlxPeakBytes)) · cache \(ByteFormat.string(s.mlxCacheBytes))",
+                        .help(L10n.tr("The Apple GPU that renders images via Metal — utilization history in the sparkline."))
+                    SysStat(icon: "bolt.fill", name: L10n.tr("MLX active"),
+                            big: ByteFormat.memory(s.mlxActiveBytes, locale: L10n.locale),
+                            sub: L10n.tr("peak \(ByteFormat.memory(s.mlxPeakBytes, locale: L10n.locale)) · cache \(ByteFormat.memory(s.mlxCacheBytes, locale: L10n.locale))"),
                             spark: vm.telemetry.mlxHistory, sparkColor: .fxAccent)
-                        .help("GPU memory MLX holds in tensors now. Peak = session high; cache = reusable buffer pool that \u{201C}Clear cache\u{201D} empties.")
+                        .help(L10n.tr("MLX tensor allocations, not the whole app. Cache is a reusable pool. Peak is the MLX high-water mark since its last reset, not this image's peak. These values overlap with process memory; do not add them together."))
                 }
 
-                SysStat(icon: "externaldrive", name: "Disk free",
-                        big: ByteFormat.string(s.diskFreeBytes),
-                        sub: "of \(ByteFormat.string(s.diskTotalBytes))",
-                        meter: fraction(Double(s.diskTotalBytes - s.diskFreeBytes), Double(s.diskTotalBytes)),
-                        meterOk: false, wide: true)
-                    .help("Free disk space — Klein 4B needs ~8 GB on disk, Klein 9B ~26 GB.")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L10n.tr("Memory measurements")).font(.fx(13, weight: .semibold))
+                    Text(L10n.tr("System swap: \(ByteFormat.memory(s.swapUsedBytes, locale: L10n.locale)). Swap belongs to the whole Mac, not just this app."))
+                    Text(L10n.tr("Model recommendations and training budgets are estimates. Actual usage depends on resolution, references, precision, LoRA rank, batch size, dataset and validation. A reusable cache alone does not indicate a leak."))
+                }
+                .font(.fx(12)).foregroundStyle(Color.fxText2)
+                .fixedSize(horizontal: false, vertical: true).fxCard(padding: 14)
+
+                SysStat(icon: "externaldrive", name: L10n.tr("Disk free"),
+                        big: ByteFormat.string(s.diskFreeBytes, locale: L10n.locale),
+                        sub: L10n.tr("of \(ByteFormat.string(s.diskTotalBytes, locale: L10n.locale))"),
+                        meter: Meter.fraction(Double(s.diskTotalBytes - s.diskFreeBytes), Double(s.diskTotalBytes)),
+                        meterOk: false)
+                    .help(L10n.tr("Free disk space — Klein 4B needs ~8 GB on disk, Klein 9B ~26 GB."))
 
                 maintenance
                 updateCheckRow
@@ -54,50 +64,45 @@ struct SystemView: View {
             .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Color.fxBg)
+        .fxPageBackground()
         .task { vm.onAppear() }
-        .onDisappear { vm.onDisappear() }
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
-            SectionTitle(text: "System")
+        FxFlowLayout(spacing: 10) {
+            SectionTitle(text: L10n.tr("System"))
             Text("\(vm.telemetry.snapshot.gpuName) · \(osVersion)")
                 .font(.fx(12)).foregroundStyle(Color.fxText3)
-            Spacer()
-            // Session stats lived in the bottom status bar until the header redesign
-            // made that bar uniform telemetry — this is their home now.
             TimelineView(.periodic(from: .now, by: 1)) { ctx in
                 HStack(spacing: 7) {
-                    FxDot(tone: .ok, live: true)
-                    Text("uptime \(stats.uptimeString(now: ctx.date)) · generations \(stats.generationCount)")
+                    FxDot(tone: .ok)
+                    Text(L10n.tr("uptime \(stats.uptimeString(now: ctx.date)) · generations \(stats.generationCount)"))
                 }
                 .font(.fxMono(11)).foregroundStyle(Color.fxText3)
             }
-            .help("This session only — time since launch and renders completed. Resets when the app quits.")
+            .help(L10n.tr("This session only — time since launch and renders completed. Resets when the app quits."))
         }
     }
 
     private var maintenance: some View {
-        HStack(spacing: 10) {
-            Text("MAINTENANCE").font(.fx(11, weight: .semibold)).tracking(0.5).foregroundStyle(Color.fxText3)
-            Spacer()
-            Button("Unload model") { vm.freeMemory() }.buttonStyle(FxSecondaryButtonStyle(height: 32))
-                .help("Free the model from RAM — it stays on disk and reloads on the next render (~50 s extra).")
-            Button("Clear cache") { vm.clearCaches() }.buttonStyle(FxSecondaryButtonStyle(height: 32))
-                .help("Delete gallery thumbnails and the MLX buffer pool — both rebuild on demand")
-            Button("Clear logs") { vm.clearLogs() }.buttonStyle(FxSecondaryButtonStyle(height: 32))
-                .help("Empty the app's log file")
-            Button("Repair library") { vm.repairLibrary() }.buttonStyle(FxSecondaryButtonStyle(height: 32))
-                .help("Sync the gallery with the Images folder: files you moved in by hand are re-adopted with their full recipe (from the PNG itself), records whose file was deleted in Finder are removed, and unreadable strays go to a Quarantine folder — nothing is ever deleted.")
-            Button("Remove all data…") { confirmRemoveAll = true }
+        FxFlowLayout(spacing: 10) {
+            Text(L10n.tr("MAINTENANCE")).font(.fx(11, weight: .semibold)).tracking(0.5).foregroundStyle(Color.fxText3)
+            Button(L10n.tr("Unload model")) { vm.freeMemory() }.buttonStyle(FxSecondaryButtonStyle(height: 32))
+                .help(L10n.tr("Free the model from RAM — it stays on disk and reloads on the next render (~50 s extra)."))
+            Button(L10n.tr("Clear cache")) { vm.clearCaches() }.buttonStyle(FxSecondaryButtonStyle(height: 32))
+                .help(L10n.tr("Delete current and older versions' app-owned caches and gallery thumbnails, then free the MLX buffer pool."))
+            Button(L10n.tr("Clear logs")) { vm.clearLogs() }.buttonStyle(FxSecondaryButtonStyle(height: 32))
+                .help(L10n.tr("Empty current and older versions' app logs, including rotated files and the Logs panel."))
+            Button(L10n.tr("Repair library")) { vm.repairLibrary() }.buttonStyle(FxSecondaryButtonStyle(height: 32))
+                .help(L10n.tr("Sync the gallery with the Images folder: files you moved in by hand are re-adopted with their full recipe (from the PNG itself), records whose file was deleted in Finder are removed, and unreadable strays go to a Quarantine folder — nothing is ever deleted."))
+            Button(L10n.tr("Remove all data…")) { confirmRemoveAll = true }
                 .buttonStyle(FxSecondaryButtonStyle(height: 32, accentText: true))
-                .help("Delete EVERYTHING this app stored — models, encoders, this app's HuggingFace cache entries, your gallery images, LoRAs, presets and logs. Use this BEFORE dragging the app to the Trash so nothing is left behind.")
-                .confirmationDialog("Remove all models & data?", isPresented: $confirmRemoveAll, titleVisibility: .visible) {
-                    Button("Remove everything", role: .destructive) { vm.removeAllData() }
-                    Button("Cancel", role: .cancel) {}
+                .help(L10n.tr("Delete current and older local libraries, migration archives, private caches, logs, settings and credential. External model originals and exported copies outside app storage are kept."))
+                .confirmationDialog(L10n.tr("Remove all models & data?"), isPresented: $confirmRemoveAll, titleVisibility: .visible) {
+                    Button(L10n.tr("Remove everything"), role: .destructive) { vm.removeAllData() }
+                    Button(L10n.tr("Cancel"), role: .cancel) {}
                 } message: {
-                    Text("Permanently deletes all downloaded models + encoders, this app's entries in the shared HuggingFace cache (other tools' caches are untouched), every image in your gallery, your LoRAs, presets and logs — no Trash. Do this right before deleting the app. The app itself stays until you trash it.")
+                    Text(L10n.tr("Permanently deletes current and older local libraries, models, gallery images, LoRAs, presets, training data, migration archives and staging copies, private caches, logs, settings and credential — no Trash. Close other copies of Typhoonminigen first. The clipboard is also cleared. External model originals, shared caches and exported copies outside app storage are kept. The app itself stays installed."))
                 }
         }
         .padding(.top, 2)
@@ -129,15 +134,15 @@ struct SystemView: View {
                             }
                         }
                         .frame(width: 16, height: 16)
-                    Text("Check for updates on launch")
+                    Text(L10n.tr("Check for updates on launch"))
                         .font(.fx(12.5)).foregroundColor(.fxText2)
                     Spacer()
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Off by default. When on, the app asks GitHub on launch (at most once an hour) whether a newer release exists; a found update shows as a pill in the header. No account, no tracking — turn it off any time.")
-            Text("Asks api.github.com for the latest release on launch — nothing else is sent, at most once an hour.")
+            .help(L10n.tr("Off by default. When on, the app asks GitHub on launch (at most once an hour) whether a newer release exists; a found update shows as a pill in the header. No account, no tracking — turn it off any time."))
+            Text(L10n.tr("Asks api.github.com for the latest release on launch — nothing else is sent, at most once an hour."))
                 .font(.fx(11)).foregroundStyle(Color.fxText3)
                 .padding(.leading, 25)
         }
@@ -147,26 +152,24 @@ struct SystemView: View {
     private var logsPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                FxDot(tone: .amber, live: true, size: 7)
-                Text("Logs").font(.fx(11)).foregroundStyle(Color.fxText3)
+                FxDot(tone: .amber, size: 7)
+                Text(L10n.tr("Logs")).font(.fx(11)).foregroundStyle(Color.fxText3)
                 Spacer()
-                Text("last \(min(vm.logLines.count, 12))").font(.fxMono(11)).foregroundStyle(Color.fxText3)
+                Text(L10n.tr("last \(min(vm.logLines.count, 12))")).font(.fxMono(11)).foregroundStyle(Color.fxText3)
             }
-            .help("Newest 12 entries of the app's log file, latest first — \u{201C}Clear logs\u{201D} above empties the file.")
+            .help(L10n.tr("Up to 12 entries from this session, newest first. “Clear logs” above also empties the log file."))
             if vm.logLines.isEmpty {
-                Text("No logs yet.").font(.fxMono(11)).foregroundStyle(Color.fxText3)
+                Text(L10n.tr("No logs yet.")).font(.fxMono(11)).foregroundStyle(Color.fxText3)
             } else {
                 VStack(alignment: .leading, spacing: 3) {
-                    ForEach(Array(vm.logLines.prefix(12).enumerated()), id: \.offset) { idx, line in
+                    // A snapshot taken when the screen opens, not a live feed: no "now" marker.
+                    ForEach(Array(vm.logLines.prefix(12).enumerated()), id: \.offset) { _, line in
                         HStack(spacing: 8) {
                             Text(line)
                                 .font(.fxMono(11))
                                 .foregroundStyle(logColor(line))
                                 .lineLimit(1).truncationMode(.middle)
                             Spacer(minLength: 0)
-                            if idx == 0 {
-                                Text("now").font(.fxMono(9.5)).foregroundStyle(Color.fxText3)
-                            }
                         }
                     }
                 }
@@ -180,7 +183,7 @@ struct SystemView: View {
     }
 
     private func logColor(_ line: String) -> Color {
-        if line.localizedCaseInsensitiveContains("error") || line.localizedCaseInsensitiveContains("failed") { return .red }
+        if line.localizedCaseInsensitiveContains("error") || line.localizedCaseInsensitiveContains("failed") { return .fxDanger }
         if line.localizedCaseInsensitiveContains("done") { return .fxOk }
         return .fxText2
     }
@@ -188,13 +191,9 @@ struct SystemView: View {
     private var osVersion: String {
         let v = ProcessInfo.processInfo.operatingSystemVersion
         let names = [26: "Tahoe", 15: "Sequoia", 14: "Sonoma"]
-        let base = v.minorVersion > 0 ? "macOS \(v.majorVersion).\(v.minorVersion)" : "macOS \(v.majorVersion)"
+        let base = v.minorVersion > 0 ? L10n.tr("macOS \(v.majorVersion).\(v.minorVersion)") : L10n.tr("macOS \(v.majorVersion)")
         if let name = names[v.majorVersion] { return "\(base) \(name)" }
         return base
-    }
-
-    private func fraction(_ part: Double, _ whole: Double) -> Double {
-        whole > 0 ? max(0, min(1, part / whole)) : 0
     }
 }
 
@@ -208,7 +207,6 @@ private struct SysStat: View {
     var meter: Double? = nil
     var meterOk: Bool = false
     var liveDot: Bool = false
-    var wide: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -216,7 +214,7 @@ private struct SysStat: View {
                 Image(systemName: icon).font(.system(size: 13)).foregroundStyle(Color.fxText3)
                 Text(name).font(.fx(11.5)).foregroundStyle(Color.fxText3).lineLimit(1)
                 Spacer(minLength: 0)
-                if liveDot { FxDot(tone: .ok, live: true, size: 7) }
+                if liveDot { FxDot(tone: .ok, size: 7) }
             }
             Text(big).font(.fxMono(21, weight: .bold)).foregroundStyle(Color.fxText)
                 .lineLimit(1).minimumScaleFactor(0.6)

@@ -1,0 +1,65 @@
+--- a/Sources/Flux2Core/Training/Control/TrainingController.swift
++++ b/Sources/Flux2Core/Training/Control/TrainingController.swift
+@@ -78,6 +78,8 @@
+ 
+     /// Called when training is resumed
+     func trainingResumed(atStep: Int)
++    /// A requested part of training was skipped. Codes are stable and contain no user data.
++    func trainingWarning(_ code: String)
+ }
+ 
+ /// Default implementations for optional observer methods
+@@ -89,6 +91,7 @@
+     func trainingFinished(success: Bool, message: String) {}
+     func trainingPaused(atStep: Int) {}
+     func trainingResumed(atStep: Int) {}
++    func trainingWarning(_ code: String) {}
+ }
+ 
+ /// Concrete implementation of TrainingController
+@@ -304,6 +307,10 @@
+         notifyObservers { $0.trainingValidationCompleted(step: step, images: images) }
+     }
+ 
++    public func notifyWarning(_ code: String) {
++        notifyObservers { $0.trainingWarning(code) }
++    }
++
+     /// Notify training finished
+     public func notifyFinished(success: Bool, message: String) {
+         setStatus(success ? .completed : .failed)
+--- a/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
++++ b/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
+@@ -519,6 +519,8 @@
+                                 embedding: embedding
+                             )
+                         } catch {
++                            if error is CancellationError { throw error }
++                            controller?.notifyWarning("dop-caption-skipped")
+                             print("  Warning: Failed to encode preservation caption: \(error)")
+                         }
+                     }
+@@ -526,6 +528,7 @@
+                 print("  Encoded \(preservationEmbeddings.count) preservation embeddings (\(embeddingByCaptionText.count) unique)")
+             } else {
+                 print("  Warning: textEncoder not provided, DOP disabled")
++                controller?.notifyWarning("dop-disabled")
+             }
+             
+             // Create DOP loss function
+@@ -568,6 +571,7 @@
+             print()
+         } else if config.dopEnabled && config.triggerWord == nil {
+             print("Warning: DOP enabled but triggerWord not set, DOP disabled")
++            controller?.notifyWarning("dop-disabled")
+             print()
+         }
+         
+@@ -690,6 +694,7 @@
+             let caption = findCaption(for: latentEntry.filename, in: cachedEmbeddings)
+             guard let embeddingEntry = cachedEmbeddings[caption] else {
+                 print("Warning: No embedding for caption '\(caption)', skipping")
++                controller?.notifyWarning("training-embedding-skipped")
+                 continue
+             }
+             

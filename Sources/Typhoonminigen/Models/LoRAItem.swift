@@ -18,6 +18,8 @@ struct LoRAItem: Identifiable, Sendable, Hashable {
     /// Where it came from ("Hugging Face: user/repo", "Baked ×0.80 from …", publish heuristic…).
     var provenance: String? = nil
 
+    var usesMetadataTrigger: Bool = true
+
     var isCompatible: Bool { tier != nil }
 }
 
@@ -28,7 +30,7 @@ struct LoRACardInfo: Codable, Sendable, Hashable {
     var about: String? = nil
     var addedAt: Date? = nil
     var provenance: String? = nil
-    var sourceRunID: String? = nil   // training-run linkage for published adapters (future jump-link)
+    var sourceRunID: String? = nil   // training-run linkage for published adapters
 
     var isEmpty: Bool {
         (about?.isEmpty ?? true) && addedAt == nil
@@ -44,4 +46,5 @@ struct LoRAUse: Sendable, Hashable, Codable {
     let path: String
     let name: String
     let scale: Float
+    var sha256: String? = nil
 }

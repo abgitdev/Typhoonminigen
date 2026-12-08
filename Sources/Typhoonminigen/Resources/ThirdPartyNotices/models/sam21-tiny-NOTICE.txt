@@ -1,0 +1,17 @@
+SAM 2.1 Tiny — optional object-selection model
+
+Original SAM 2 / SAM 2.1 models: FAIR, Meta Platforms, Inc. and affiliates.
+Core ML Float16 conversion distributed by Apple as apple/coreml-sam2.1-tiny.
+Apple model revision: 39ae0a8a83e5e6cd196e804bf7cccc5f8171f306
+Model source: https://huggingface.co/apple/coreml-sam2.1-tiny/tree/39ae0a8a83e5e6cd196e804bf7cccc5f8171f306
+The original model card is reproduced in sam21-tiny-README.md.
+License: Apache License, Version 2.0. Full text: sam2-LICENSE.txt.
+Original SAM source: https://github.com/facebookresearch/sam2
+License source revision: 2b90b9f5ceec907a1c18123530e92e794ad901a4
+
+The Apple model card credits the conversion fork at
+https://github.com/huggingface/segment-anything-2/tree/coreml-conversion
+Typhoonminigen downloads or imports these models separately. No model weights
+are bundled with the app. The model payload is used unchanged; Core ML compiles
+local temporary packages for inference. These notices remain available offline
+in the app for downloaded and imported model packages.

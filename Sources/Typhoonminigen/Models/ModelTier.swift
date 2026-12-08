@@ -1,13 +1,11 @@
-import Foundation
 import Flux2Core
-import FluxTextEncoders
 
 /// The inference models the app ships: **FLUX.2 Klein 4B** (light tier for 16–24 GB Macs,
 /// Apache 2.0, tokenless) and **FLUX.2 Klein 9B** (quality ceiling, 32 GB+, gated).
 /// Thin bridge over `Flux2Model`.
 ///
 /// Kept as an enum so the model identity keeps flowing unchanged through the gallery
-/// records, model manager and LoRA matching. The engine supports other variants (Dev),
+/// records, model setup and LoRA matching. The engine supports other variants (Dev),
 /// but the app deliberately exposes only the two Klein tiers — Dev would make Mistral 24B
 /// the text encoder, which cannot fit alongside generation on consumer RAM.
 enum ModelTier: String, CaseIterable, Identifiable, Sendable, Codable {
@@ -16,7 +14,6 @@ enum ModelTier: String, CaseIterable, Identifiable, Sendable, Codable {
 
     var id: String { rawValue }
 
-    /// The underlying engine model variant.
     var flux2Model: Flux2Model {
         switch self {
         case .klein4B: return .klein4B
@@ -52,39 +49,4 @@ enum ModelTier: String, CaseIterable, Identifiable, Sendable, Codable {
 
     /// Whether downloading needs an HF token (9B is gated; 4B is Apache, tokenless).
     var isGated: Bool { transformerVariant.isGated }
-
-    /// Verifies a Qwen3 encoder is FULLY on disk at {models}/lmstudio-community/{name}. Mirrors the
-    /// engine's findQwen3ModelPath location AND its shard verification: config.json alone is NOT
-    /// proof — an interrupted download leaves config without weights (seen live 2026-06-10), and the
-    /// engine would then lazy-fetch GBs silently.
-    private static func qwenEncoderPresent(_ name: String) -> Bool {
-        let fm = FileManager.default
-        let dir = AppPaths.models.appendingPathComponent("lmstudio-community/\(name)", isDirectory: true)
-        guard fm.fileExists(atPath: dir.appendingPathComponent("config.json").path) else { return false }
-        if let data = try? Data(contentsOf: dir.appendingPathComponent("model.safetensors.index.json")),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let map = obj["weight_map"] as? [String: String] {
-            let shards = Set(map.values)
-            return !shards.isEmpty && shards.allSatisfy {
-                fm.fileExists(atPath: dir.appendingPathComponent($0).path)
-            }
-        }
-        return fm.fileExists(atPath: dir.appendingPathComponent("model.safetensors").path)
-    }
-
-    /// Per-variant on-disk status of this tier's two Qwen3 encoders (8-bit, 4-bit). The engine
-    /// loads whichever is present, PREFERRING 8-bit — so when both are on disk the encoder-only
-    /// quality rungs (Klein 9B Standard vs Best) resolve to the SAME render. Drives the honest 9B
-    /// note on the Generate panel.
-    var encodersOnDisk: (eightBit: Bool, fourBit: Bool) {
-        let names = self == .klein4B ? ("Qwen3-4B-MLX-8bit", "Qwen3-4B-MLX-4bit")
-                                     : ("Qwen3-8B-MLX-8bit", "Qwen3-8B-MLX-4bit")
-        return (Self.qwenEncoderPresent(names.0), Self.qwenEncoderPresent(names.1))
-    }
-
-    /// True when SOME usable Qwen3 encoder for this tier is on disk (the engine accepts 8-bit or 4-bit).
-    var isEncoderDownloaded: Bool {
-        let e = encodersOnDisk
-        return e.eightBit || e.fourBit
-    }
 }

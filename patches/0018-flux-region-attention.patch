@@ -1,0 +1,815 @@
+diff --git a/Sources/Flux2Core/Loading/KleinTextEncoder.swift b/Sources/Flux2Core/Loading/KleinTextEncoder.swift
+--- a/Sources/Flux2Core/Loading/KleinTextEncoder.swift
++++ b/Sources/Flux2Core/Loading/KleinTextEncoder.swift
+@@ -152,6 +152,12 @@
+         return embeddings
+     }
+ 
++    /// Inference-only Region encoding refuses the ordinary cleaning/truncation fallback.
++    public func encodeRegionalPrompt(_ prompt: String) throws -> MLXArray {
++        try FluxTextEncoders.shared.validateKleinRegionalPrompt(prompt)
++        return try encode(prompt, upsample: false)
++    }
++
+     /// Encode a text prompt to Klein embeddings and return the used prompt
+     /// - Parameters:
+     ///   - prompt: Text prompt to encode
+diff --git a/Sources/Flux2Core/Loading/WeightLoader.swift b/Sources/Flux2Core/Loading/WeightLoader.swift
+--- a/Sources/Flux2Core/Loading/WeightLoader.swift
++++ b/Sources/Flux2Core/Loading/WeightLoader.swift
+@@ -11,7 +11,7 @@
+     /// Load all weights from a model directory
+     /// - Parameter modelPath: Path to directory containing safetensors files
+     /// - Returns: Dictionary of weight name to MLXArray
+-    public static func loadWeights(from modelPath: String) throws -> [String: MLXArray] {
++    public static func loadWeights(from modelPath: String, regionalLazyLocal: Bool = false) throws -> [String: MLXArray] {
+         let fm = FileManager.default
+         let contents = try fm.contentsOfDirectory(atPath: modelPath)
+         let safetensorFiles = contents.filter { $0.hasSuffix(".safetensors") }.sorted()
+@@ -26,17 +26,30 @@
+ 
+         for filename in safetensorFiles {
+             let filePath = "\(modelPath)/\(filename)"
+-            let weights = try loadArrays(url: URL(fileURLWithPath: filePath), stream: .cpu)
+-
+-            // Safetensor payloads are lazy CPU file reads. Finish each read before
+-            // later GPU mapping/conversion can wait on the original NAS file.
+-            for key in weights.keys.sorted() {
+-                guard let value = weights[key] else { continue }
+-                eval(value)
+-                allWeights[key] = value
+-            }
+-
+-            Flux2Debug.log("Loaded \(weights.count) tensors from \(filename)")
++            if regionalLazyLocal {
++                // The compact Region route keeps BF16 reads/casts lazy until native MLX
++                // quantization. This opt-in is forbidden on network volumes; ordinary
++                // inference/training keep their eager NAS-safe CPU loader below.
++                let source = URL(fileURLWithPath: filePath).resolvingSymlinksInPath()
++                guard try source.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal == true else {
++                    throw Flux2Error.invalidConfiguration("Compact Region requires transformer weights on a local volume")
++                }
++                let weights = try loadArrays(url: source)
++                for (key, value) in weights { allWeights[key] = value }
++                Flux2Debug.log("Loaded \(weights.count) lazy tensors from \(filename)")
++            } else {
++                let weights = try loadArrays(url: URL(fileURLWithPath: filePath), stream: .cpu)
++
++                // Safetensor payloads are lazy CPU file reads. Finish each read before
++                // later GPU mapping/conversion can wait on the original NAS file.
++                for key in weights.keys.sorted() {
++                    guard let value = weights[key] else { continue }
++                    eval(value)
++                    allWeights[key] = value
++                }
++                Flux2Debug.log("Loaded \(weights.count) tensors from \(filename)")
++            }
++
+         }
+ 
+         return allWeights
+@@ -61,11 +74,11 @@
+     /// Supports both Diffusers format and BFL native format
+     /// Note: For Diffusers quanto format, entries are removed from `weights` as they are mapped
+     /// to avoid holding both raw quanto (~32GB) and dequantified float16 (~60GB) simultaneously.
+-    static func mapTransformerWeights(_ weights: inout [String: MLXArray]) -> [String: MLXArray] {
++    static func mapTransformerWeights(_ weights: inout [String: MLXArray], regionalLazyLocal: Bool = false) -> [String: MLXArray] {
+         // Detect format
+         if isBFLFormat(weights) {
+             Flux2Debug.log("Detected BFL native format weights")
+-            return mapBFLTransformerWeights(&weights)
++            return mapBFLTransformerWeights(&weights, regionalLazyLocal: regionalLazyLocal)
+         }
+ 
+         Flux2Debug.log("Detected Diffusers format weights")
+@@ -76,7 +89,7 @@
+     /// BFL format uses fused QKV and different naming conventions
+     /// Entries are removed from the input dict as they are processed to minimize peak memory,
+     /// avoiding holding both raw bf16 weights and mapped/converted weights simultaneously.
+-    private static func mapBFLTransformerWeights(_ weights: inout [String: MLXArray]) -> [String: MLXArray] {
++    private static func mapBFLTransformerWeights(_ weights: inout [String: MLXArray], regionalLazyLocal: Bool = false) -> [String: MLXArray] {
+         var mapped: [String: MLXArray] = [:]
+ 
+         // Debug: count double_blocks keys
+@@ -220,23 +233,25 @@
+             Flux2Debug.verbose("  - \(key): \(mapped[key]!.shape)")
+         }
+ 
+-        // DEBUG: Print raw BFL weight statistics BEFORE conversion
+-        Flux2Debug.log("=== Raw BFL Weight Statistics (BEFORE conversion) ===")
+-        for key in ["xEmbedder.weight", "contextEmbedder.weight",
+-                    "transformerBlocks.0.attn.toQ.weight",
+-                    "transformerBlocks.0.ff.activation.proj.weight",
+-                    "singleTransformerBlocks.0.attn.toQkvMlp.weight"] {
+-            if let w = mapped[key] {
+-                eval(w)
+-                // Convert to float32 for accurate stats
+-                let wf32 = w.asType(.float32)
+-                let absVal = MLX.abs(wf32)
+-                let meanVal = mean(absVal).item(Float.self)
+-                let maxVal = MLX.max(absVal).item(Float.self)
+-                let minVal = MLX.min(absVal).item(Float.self)
+-                let hasNaN = any(isNaN(wf32)).item(Bool.self)
+-                let numInf = sum(MLX.abs(wf32) .> 1e30).item(Int.self)  // Count very large values as proxy for inf
+-                Flux2Debug.log("  \(key): dtype=\(w.dtype), shape=\(w.shape), mean=\(meanVal), max=\(maxVal), min=\(minVal), hasNaN=\(hasNaN), numInf=\(numInf)")
++        if !regionalLazyLocal {
++            // DEBUG: Print raw BFL weight statistics BEFORE conversion
++            Flux2Debug.log("=== Raw BFL Weight Statistics (BEFORE conversion) ===")
++            for key in ["xEmbedder.weight", "contextEmbedder.weight",
++                        "transformerBlocks.0.attn.toQ.weight",
++                        "transformerBlocks.0.ff.activation.proj.weight",
++                        "singleTransformerBlocks.0.attn.toQkvMlp.weight"] {
++                if let w = mapped[key] {
++                    eval(w)
++                    // Convert to float32 for accurate stats
++                    let wf32 = w.asType(.float32)
++                    let absVal = MLX.abs(wf32)
++                    let meanVal = mean(absVal).item(Float.self)
++                    let maxVal = MLX.max(absVal).item(Float.self)
++                    let minVal = MLX.min(absVal).item(Float.self)
++                    let hasNaN = any(isNaN(wf32)).item(Bool.self)
++                    let numInf = sum(MLX.abs(wf32) .> 1e30).item(Int.self)  // Count very large values as proxy for inf
++                    Flux2Debug.log("  \(key): dtype=\(w.dtype), shape=\(w.shape), mean=\(meanVal), max=\(maxVal), min=\(minVal), hasNaN=\(hasNaN), numInf=\(numInf)")
++                }
+             }
+         }
+ 
+@@ -248,14 +263,14 @@
+         // Progressive removal from `mapped` avoids holding both dicts simultaneously.
+         var converted: [String: MLXArray] = [:]
+         var convertedCount = 0
+-        let mappedKeys = mapped.keys.sorted()
++        let mappedKeys = regionalLazyLocal ? Array(mapped.keys) : mapped.keys.sorted()
+         for key in mappedKeys {
+             guard let value = mapped.removeValue(forKey: key) else { continue }
+             if value.dtype == .bfloat16 {
+                 // Materialize one cast before retaining it and advancing to the
+                 // next weight, releasing its lazy source graph progressively.
+                 let convertedValue = value.asType(.float16)
+-                eval(convertedValue)
++                if !regionalLazyLocal { eval(convertedValue) }
+                 converted[key] = convertedValue
+                 convertedCount += 1
+             } else {
+@@ -264,24 +279,26 @@
+         }
+         Flux2Debug.log("Converted \(convertedCount) bfloat16 weights to float16 (direct)")
+ 
+-        // DEBUG: Print weight statistics for key layers (AFTER processing)
+-        Flux2Debug.log("=== BFL Weight Statistics (AFTER processing) ===")
+-        for key in ["xEmbedder.weight", "contextEmbedder.weight",
+-                    "transformerBlocks.0.attn.toQ.weight",
+-                    "transformerBlocks.0.ff.activation.proj.weight",
+-                    "singleTransformerBlocks.0.attn.toQkvMlp.weight"] {
+-            if let w = converted[key] {
+-                eval(w)
+-                let wf32 = w.asType(.float32)
+-                let absVal = MLX.abs(wf32)
+-                let meanVal = mean(absVal).item(Float.self)
+-                let maxVal = MLX.max(absVal).item(Float.self)
+-                let minVal = MLX.min(absVal).item(Float.self)
+-                let hasNaN = any(isNaN(wf32)).item(Bool.self)
+-                let numInf = sum(MLX.abs(wf32) .> 1e30).item(Int.self)  // Count very large values as proxy for inf
+-                Flux2Debug.log("  \(key): dtype=\(w.dtype), shape=\(w.shape), mean=\(meanVal), max=\(maxVal), min=\(minVal), hasNaN=\(hasNaN), numInf=\(numInf)")
+-            } else {
+-                Flux2Debug.log("  \(key): NOT FOUND")
++        if !regionalLazyLocal {
++            // DEBUG: Print weight statistics for key layers (AFTER processing)
++            Flux2Debug.log("=== BFL Weight Statistics (AFTER processing) ===")
++            for key in ["xEmbedder.weight", "contextEmbedder.weight",
++                        "transformerBlocks.0.attn.toQ.weight",
++                        "transformerBlocks.0.ff.activation.proj.weight",
++                        "singleTransformerBlocks.0.attn.toQkvMlp.weight"] {
++                if let w = converted[key] {
++                    eval(w)
++                    let wf32 = w.asType(.float32)
++                    let absVal = MLX.abs(wf32)
++                    let meanVal = mean(absVal).item(Float.self)
++                    let maxVal = MLX.max(absVal).item(Float.self)
++                    let minVal = MLX.min(absVal).item(Float.self)
++                    let hasNaN = any(isNaN(wf32)).item(Bool.self)
++                    let numInf = sum(MLX.abs(wf32) .> 1e30).item(Int.self)  // Count very large values as proxy for inf
++                    Flux2Debug.log("  \(key): dtype=\(w.dtype), shape=\(w.shape), mean=\(meanVal), max=\(maxVal), min=\(minVal), hasNaN=\(hasNaN), numInf=\(numInf)")
++                } else {
++                    Flux2Debug.log("  \(key): NOT FOUND")
++                }
+             }
+         }
+ 
+@@ -557,9 +574,13 @@
+     /// to reduce peak memory from ~98GB to ~71GB.
+     public static func applyTransformerWeights(
+         _ weights: inout [String: MLXArray],
+-        to model: Flux2Transformer2DModel
++        to model: Flux2Transformer2DModel,
++        regionalLazyLocal: Bool = false
+     ) throws {
+-        let mapped = mapTransformerWeights(&weights)
++        if regionalLazyLocal && !isBFLFormat(weights) {
++            throw Flux2Error.invalidConfiguration("Compact Region requires native BFL transformer weights")
++        }
++        let mapped = mapTransformerWeights(&weights, regionalLazyLocal: regionalLazyLocal)
+ 
+         // Use MLX's built-in weight loading - flatten to get full paths
+         let flattenedArray = model.parameters().flattened()
+diff --git a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+--- a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
++++ b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+@@ -296,7 +296,8 @@
+     }
+ 
+     /// Load transformer for Phase 2
+-    private func loadTransformer() async throws {
++    private func loadTransformer(regionalLazyLocal: Bool = false, executionCheckpoint: (@Sendable () throws -> Void)? = nil) async throws {
++        try executionCheckpoint?()
+         guard transformer == nil else { return }
+ 
+         MLX.Memory.peakMemory = 0
+@@ -332,10 +333,12 @@
+         // Load weights with explicit memory management
+         // For large models (Dev), this can temporarily use 2x memory during mapping
+         Flux2Debug.log("Loading transformer weights from disk...")
+-        var weights = try Flux2WeightLoader.loadWeights(from: modelPath)
++        var weights = try Flux2WeightLoader.loadWeights(from: modelPath.path, regionalLazyLocal: regionalLazyLocal)
++        try executionCheckpoint?()
+ 
+         Flux2Debug.log("Applying weights to model...")
+-        try Flux2WeightLoader.applyTransformerWeights(&weights, to: candidate)
++        try Flux2WeightLoader.applyTransformerWeights(&weights, to: candidate, regionalLazyLocal: regionalLazyLocal)
++        try executionCheckpoint?()
+ 
+         // Explicitly release the raw weights dictionary to free memory
+         // This is important for Dev model where weights can be ~32GB
+@@ -359,6 +362,7 @@
+             memoryManager.logMemoryState()
+             quantize(model: candidate, groupSize: groupSize, bits: bits)
+             eval(candidate.parameters())
++            try executionCheckpoint?()
+             memoryManager.fullCleanup()
+             memoryManager.logMemoryState()
+             Flux2Debug.log("Transformer quantized to QuantizedLinear (\(bits)-bit)")
+@@ -382,6 +386,7 @@
+         eval(candidate.parameters())
+ 
+         memoryManager.logMemoryState()
++        try executionCheckpoint?()
+         transformer = candidate
+         Flux2Debug.log("Transformer loaded successfully")
+     }
+@@ -642,6 +647,8 @@
+         guidance: Float = 4.0,
+         seed: UInt64? = nil,
+         upsamplePrompt: Bool = false,
++        regionConfiguration: Flux2RegionConfiguration? = nil,
++        regionExecutionCheckpoint: (@Sendable () throws -> Void)? = nil,
+         checkpointInterval: Int? = nil,
+         onProgress: Flux2ProgressCallback? = nil,
+         onCheckpoint: Flux2CheckpointCallback? = nil
+@@ -656,6 +663,8 @@
+             guidance: guidance,
+             seed: seed,
+             upsamplePrompt: upsamplePrompt,
++            regionConfiguration: regionConfiguration,
++            regionExecutionCheckpoint: regionExecutionCheckpoint,
+             checkpointInterval: checkpointInterval,
+             onProgress: onProgress,
+             onCheckpoint: onCheckpoint
+@@ -788,10 +797,50 @@
+         upsamplePrompt: Bool,
+         precomputedEmbeddings: MLXArray? = nil,
+         inpaintOptions: Flux2Inpaint.Options? = nil,
++        regionConfiguration: Flux2RegionConfiguration? = nil,
++        regionExecutionCheckpoint: (@Sendable () throws -> Void)? = nil,
+         checkpointInterval: Int?,
+         onProgress: Flux2ProgressCallback?,
+         onCheckpoint: Flux2CheckpointCallback?
+     ) async throws -> Flux2GenerationResult {
++        let checkRegion: @Sendable () throws -> Void = {
++            guard regionConfiguration != nil else { return }
++            try Task.checkCancellation()
++            try regionExecutionCheckpoint?()
++        }
++        let previousMemoryProfile = memoryProfile
++        let previousMemoryOptimization = memoryOptimization
++        if let regionConfiguration {
++            guard (model == .klein4B || model == .klein9B), (1...20).contains(steps),
++                  !upsamplePrompt, interpretImagePaths == nil, precomputedEmbeddings == nil,
++                  inpaintOptions == nil, checkpointInterval == nil, onCheckpoint == nil,
++                  !hasLoRA, loraSchedulerOverrides == nil, let modelPaths, modelPaths.available,
++                  case .textToImage = mode else {
++                throw Flux2Error.invalidConfiguration("Region requires local distilled Klein T2I, up to 20 steps, and no references, LoRA, enhancement or previews")
++            }
++            guard model != .klein9B || (quantization.transformer == .qint8 && quantization.textEncoder == .mlx4bit) else {
++                throw Flux2Error.invalidConfiguration("Klein 9B Region requires the Compact model configuration")
++            }
++            if model == .klein9B {
++                let root = modelPaths.transformer.resolvingSymlinksInPath()
++                guard try root.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal == true else {
++                    throw Flux2Error.invalidConfiguration("Compact Region requires transformer weights on a local volume")
++                }
++            }
++            _ = try regionConfiguration.owners(width: width, height: height)
++            _ = try regionConfiguration.effectivePrompts(globalPrompt: prompt)
++            try checkRegion()
++            // A previous render must not overlap its transformer with N+1 text encodes.
++            unloadTransformer()
++            memoryProfile = .conservative
++            memoryOptimization = .init(evalFrequency: 1, clearCacheOnEval: true, evalBetweenPhases: true)
++        }
++        defer {
++            if regionConfiguration != nil {
++                memoryProfile = previousMemoryProfile
++                memoryOptimization = previousMemoryOptimization
++            }
++        }
+         if let inpaintOptions {
+             guard case .imageToImage(_, .some) = mode else {
+                 throw Flux2Error.invalidConfiguration("Masked edit options require an image-to-image edit mask")
+@@ -832,6 +881,7 @@
+         // Note: Progress will be reported once denoising loop starts with accurate step count
+ 
+         let textEmbeddings: MLXArray
++        var regionalContexts: [MLXArray] = []
+         var finalUsedPrompt: String = prompt
+         var wasPromptUpsampled: Bool = false
+ 
+@@ -849,7 +899,9 @@
+             MemoryConfig.applyCacheLimit(bytes: phaseLimits.textEncoding)
+ 
+             profiler.start("1. Load Text Encoder")
++            try checkRegion()
+             try await loadTextEncoder()
++            try checkRegion()
+             profiler.end("1. Load Text Encoder")
+ 
+             // === INTERPRET IMAGES: VLM semantic analysis ===
+@@ -983,6 +1035,21 @@
+ 
+                     // Step 6: Encode with Qwen3 (already upsampled, so upsample=false)
+                     textEmbeddings = try kleinEncoder!.encode(enhancedPrompt, upsample: false)
++                } else if let regionConfiguration {
++                    let prompts = try regionConfiguration.effectivePrompts(globalPrompt: enrichedPrompt)
++                    var contexts: [MLXArray] = []
++                    for regionalPrompt in prompts {
++                        try checkRegion()
++                        let states = try kleinEncoder!.encodeRegionalPrompt(regionalPrompt)
++                        guard states.shape == [1, 512, model.transformerConfig.jointAttentionDim] else {
++                            throw Flux2Error.invalidConfiguration("Region requires native 512-token Klein conditioning")
++                        }
++                        eval(states)
++                        try checkRegion()
++                        contexts.append(states)
++                    }
++                    textEmbeddings = contexts[0]
++                    regionalContexts = Array(contexts.dropFirst())
+                 } else {
+                     // Standard Klein encoding (text-only upsampling if enabled)
+                     let (embeddings, usedPrompt) = try kleinEncoder!.encodeWithPrompt(enrichedPrompt, upsample: upsamplePrompt)
+@@ -1013,7 +1080,10 @@
+ 
+         // Load transformer
+         profiler.start("4. Load Transformer")
+-        try await loadTransformer()
++        try checkRegion()
++        try await loadTransformer(regionalLazyLocal: regionConfiguration != nil && model == .klein9B,
++                                  executionCheckpoint: regionConfiguration == nil ? nil : checkRegion)
++        try checkRegion()
+         profiler.end("4. Load Transformer")
+ 
+         // Load VAE
+@@ -1375,6 +1445,17 @@
+         // Pack patchified latents to sequence format for transformer [B, seq_len, 128]
+         var packedLatents = LatentUtils.packPatchifiedToSequence(patchifiedLatents)
+         eval(packedLatents)
++        var regionalAttention: Flux2RegionAttention?
++        var regionalContext: MLXArray?
++        if let regionConfiguration {
++            regionalAttention = try Flux2RegionAttention(configuration: regionConfiguration,
++                width: validWidth, height: validHeight, checkpoint: checkRegion)
++            let context = concatenated([textEmbeddings] + regionalContexts, axis: 1)
++            eval(context)
++            regionalContext = context
++            regionalContexts.removeAll()
++            try checkRegion()
++        }
+ 
+         // Generate position IDs for latents and text
+         let textLength = textEmbeddings.shape[1]
+@@ -1420,15 +1501,25 @@
+                 throw Flux2Error.generationCancelled
+             }
+ 
+-            // Run transformer
+-            let noisePred = transformer.callAsFunction(
+-                hiddenStates: packedLatents,
+-                encoderHiddenStates: textEmbeddings,
+-                timestep: t,
+-                guidance: guidanceTensor,
+-                imgIds: imageIds,
+-                txtIds: textIds
+-            )
++            // A single full-image prediction and Euler update for either path.
++            let noisePred: MLXArray
++            if let regionalAttention, let regionalContext {
++                try checkRegion()
++                noisePred = try transformer.callAsFunctionChecked(
++                    hiddenStates: packedLatents, encoderHiddenStates: regionalContext,
++                    timestep: t, guidance: guidanceTensor, imgIds: imageIds,
++                    txtIds: regionalAttention.textIDs, regionalMask: regionalAttention.mask,
++                    executionCheckpoint: checkRegion)
++            } else {
++                noisePred = transformer.callAsFunction(
++                    hiddenStates: packedLatents,
++                    encoderHiddenStates: textEmbeddings,
++                    timestep: t,
++                    guidance: guidanceTensor,
++                    imgIds: imageIds,
++                    txtIds: textIds
++                )
++            }
+ 
+             // Scheduler step
+             packedLatents = scheduler.step(
+@@ -1439,6 +1530,7 @@
+ 
+             // Synchronize GPU
+             eval(packedLatents)
++            try checkRegion()
+ 
+             // MEMORY OPTIMIZATION: Periodic cache clearing to prevent memory buildup
+             if clearCacheEveryNSteps > 0 && (stepIdx + 1) % clearCacheEveryNSteps == 0 {
+@@ -1524,9 +1616,23 @@
+         // MEMORY OPTIMIZATION: Set cache limit for VAE decoding phase
+         MemoryConfig.applyCacheLimit(bytes: phaseLimits.vaeDecoding)
+ 
++        var finalDecodeInput = finalLatents
++        if regionConfiguration != nil {
++            // Copy the already evaluated native bytes, without a dtype conversion,
++            // then release the denoiser before the VAE's largest allocations.
++            finalDecodeInput = MLXArray(data: finalLatents.asData(access: .copy))
++            eval(finalDecodeInput)
++            regionalContext = nil
++            regionalAttention = nil
++            unloadTransformer()
++            eval([])
++            memoryManager.fullCleanup()
++            try checkRegion()
++        }
+         profiler.start("7. VAE Decode")
+-        let decoded = vae!.decode(finalLatents)
++        let decoded = vae!.decode(finalDecodeInput)
+         eval(decoded)
++        try checkRegion()
+         profiler.end("7. VAE Decode")
+ 
+         // Convert to CGImage
+diff --git a/Sources/Flux2Core/Pipeline/Flux2RegionAttention.swift b/Sources/Flux2Core/Pipeline/Flux2RegionAttention.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/Flux2Core/Pipeline/Flux2RegionAttention.swift
+@@ -0,0 +1,27 @@
++import MLX
++
++struct Flux2RegionAttention {
++    let mask: MLXArray
++    let textIDs: MLXArray
++
++    init(configuration: Flux2RegionConfiguration, width: Int, height: Int,
++         checkpoint: () throws -> Void) throws {
++        let owners = try configuration.owners(width: width, height: height)
++        let count = configuration.regions.count
++        let length = (count + 1) * 512 + owners.count
++        // The canvas/region bounds above keep this single F32 mask at <=121 MiB.
++        var values = [Float](repeating: 0, count: length * length)
++        for query in 0..<length {
++            if query % 64 == 0 { try checkpoint() }
++            for key in 0..<length where !Flux2RegionConfiguration.allows(
++                query: query, key: key, owners: owners, regionCount: count) {
++                values[query * length + key] = -.infinity
++            }
++        }
++        mask = MLXArray(values).reshaped([1, 1, length, length])
++        let nativeIDs = LatentUtils.generateTextPositionIDs(length: 512)
++        textIDs = concatenated(Array(repeating: nativeIDs, count: count + 1), axis: 0)
++        eval(mask, textIDs)
++        try checkpoint()
++    }
++}
+diff --git a/Sources/Flux2Core/Pipeline/Flux2RegionConfiguration.swift b/Sources/Flux2Core/Pipeline/Flux2RegionConfiguration.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/Flux2Core/Pipeline/Flux2RegionConfiguration.swift
+@@ -0,0 +1,85 @@
++import Foundation
++
++/// A normalized XYXY rectangle and its text, in semantic display order.
++public struct Flux2RegionDescriptor: Sendable {
++    public let prompt: String
++    public let box: [Double]
++
++    public init(prompt: String, box: [Double]) throws {
++        guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
++              prompt.utf8.count <= 32_000, box.count == 4,
++              box.allSatisfy({ $0.isFinite && (0...1).contains($0) }),
++              box[0] < box[2], box[1] < box[3] else {
++            throw Flux2Error.invalidConfiguration("Invalid regional prompt or normalized rectangle")
++        }
++        self.prompt = prompt; self.box = box
++    }
++}
++
++/// Full-canvas attention guidance; it never crops latents or mixes local predictions.
++public struct Flux2RegionConfiguration: Sendable {
++    public static let legacyAlgorithm = "global-canvas-regional-attention-v1"
++    public static let currentAlgorithm = "global-canvas-regional-attention-scene-once-v2"
++    // Retain the legacy static alias for existing direct engine callers.
++    public static let algorithm = legacyAlgorithm
++    public let algorithm: String
++    public let regions: [Flux2RegionDescriptor]
++    public init(algorithm: String = Self.legacyAlgorithm, regions: [Flux2RegionDescriptor]) throws {
++        guard algorithm == Self.legacyAlgorithm || algorithm == Self.currentAlgorithm else {
++            throw Flux2Error.invalidConfiguration("Unsupported Region conditioning algorithm")
++        }
++        guard (1...4).contains(regions.count) else {
++            throw Flux2Error.invalidConfiguration("Region requires one to four rectangles")
++        }
++        self.algorithm = algorithm; self.regions = regions
++    }
++
++    public func effectivePrompts(globalPrompt: String) throws -> [String] {
++        guard !globalPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
++              globalPrompt.utf8.count <= 64_002 else {
++            throw Flux2Error.invalidConfiguration("Invalid global Region prompt")
++        }
++        return [globalPrompt] + regions.map { algorithm == Self.legacyAlgorithm ? $0.prompt + "\n\n" + globalPrompt : $0.prompt }
++    }
++
++    /// Select original /16 patch centers. Later regions own overlapping cells.
++    public func owners(width: Int, height: Int) throws -> [Int] {
++        guard (512...1536).contains(width), (512...1536).contains(height),
++              width % 32 == 0, height % 32 == 0, width * height <= 1_048_576 else {
++            throw Flux2Error.invalidConfiguration("Region canvas exceeds its attention memory budget")
++        }
++        let columns = width / 16, rows = height / 16
++        var result = [Int](repeating: -1, count: columns * rows)
++        for (index, region) in regions.enumerated() {
++            for row in 0..<rows {
++                let y = (Double(row) + 0.5) / Double(rows)
++                guard y >= region.box[1], y < region.box[3] else { continue }
++                for column in 0..<columns {
++                    let x = (Double(column) + 0.5) / Double(columns)
++                    if x >= region.box[0], x < region.box[2] { result[row * columns + column] = index }
++                }
++            }
++        }
++        guard regions.indices.allSatisfy({ result.contains($0) }) else {
++            throw Flux2Error.invalidConfiguration("A region covers no patch or is fully covered by later regions")
++        }
++        return result
++    }
++
++    /// TT: same text record; II: full canvas; IT/TI: global plus owning region.
++    public static func allows(query: Int, key: Int, owners: [Int], regionCount: Int,
++                              tokensPerRecord: Int = 512) -> Bool {
++        guard (1...4).contains(regionCount), (1...512).contains(tokensPerRecord) else { return false }
++        let text = (regionCount + 1) * tokensPerRecord, length = text + owners.count
++        guard query >= 0, key >= 0, query < length, key < length else { return false }
++        let queryText = query < text, keyText = key < text
++        if !queryText && !keyText { return true }
++        if queryText && keyText { return query / tokensPerRecord == key / tokensPerRecord }
++        if !queryText {
++            let record = key / tokensPerRecord
++            return record == 0 || owners[query - text] == record - 1
++        }
++        let record = query / tokensPerRecord
++        return record == 0 || owners[key - text] == record - 1
++    }
++}
+diff --git a/Sources/Flux2Core/Transformer/Flux2Attention.swift b/Sources/Flux2Core/Transformer/Flux2Attention.swift
+--- a/Sources/Flux2Core/Transformer/Flux2Attention.swift
++++ b/Sources/Flux2Core/Transformer/Flux2Attention.swift
+@@ -103,7 +103,8 @@
+     public func callAsFunction(
+         hiddenStates: MLXArray,
+         encoderHiddenStates: MLXArray,
+-        rotaryEmb: (cos: MLXArray, sin: MLXArray)? = nil
++        rotaryEmb: (cos: MLXArray, sin: MLXArray)? = nil,
++        regionalMask: MLXArray? = nil
+     ) -> (hiddenStates: MLXArray, encoderHiddenStates: MLXArray) {
+         Flux2Debug.verbose("Flux2Attention input - img: \(hiddenStates.shape), txt: \(encoderHiddenStates.shape)")
+ 
+@@ -170,7 +171,7 @@
+             keys: concatK,
+             values: concatV,
+             scale: Float(1.0 / sqrt(Float(headDim))),
+-            mask: nil
++            mask: regionalMask?.asType(concatQ.dtype)
+         )
+         Flux2Debug.verbose("Attention output: \(attnOutput.shape)")
+ 
+diff --git a/Sources/Flux2Core/Transformer/Flux2ParallelAttention.swift b/Sources/Flux2Core/Transformer/Flux2ParallelAttention.swift
+--- a/Sources/Flux2Core/Transformer/Flux2ParallelAttention.swift
++++ b/Sources/Flux2Core/Transformer/Flux2ParallelAttention.swift
+@@ -71,7 +71,8 @@
+     /// - Returns: Updated hidden states [B, S, dim]
+     public func callAsFunction(
+         hiddenStates: MLXArray,
+-        rotaryEmb: (cos: MLXArray, sin: MLXArray)? = nil
++        rotaryEmb: (cos: MLXArray, sin: MLXArray)? = nil,
++        regionalMask: MLXArray? = nil
+     ) -> MLXArray {
+         let batchSize = hiddenStates.shape[0]
+         let seqLen = hiddenStates.shape[1]
+@@ -106,7 +107,7 @@
+             keys: k,
+             values: vReshaped,
+             scale: Float(1.0 / sqrt(Float(headDim))),
+-            mask: nil
++            mask: regionalMask?.asType(q.dtype)
+         )
+ 
+         // Reshape attention output: [B, H, S, D] -> [B, S, H*D]
+diff --git a/Sources/Flux2Core/Transformer/Flux2SingleBlock.swift b/Sources/Flux2Core/Transformer/Flux2SingleBlock.swift
+--- a/Sources/Flux2Core/Transformer/Flux2SingleBlock.swift
++++ b/Sources/Flux2Core/Transformer/Flux2SingleBlock.swift
+@@ -61,7 +61,8 @@
+         encoderHiddenStates: MLXArray?,
+         temb: MLXArray,
+         rotaryEmb: (cos: MLXArray, sin: MLXArray)? = nil,
+-        modParams: [ModulationParams]? = nil
++        modParams: [ModulationParams]? = nil,
++        regionalMask: MLXArray? = nil
+     ) -> MLXArray {
+         let residual = hiddenStates
+ 
+@@ -85,7 +86,7 @@
+         }
+ 
+         // Parallel attention + FFN
+-        var output = attn(hiddenStates: normalized, rotaryEmb: rotaryEmb)
++        var output = attn(hiddenStates: normalized, rotaryEmb: rotaryEmb, regionalMask: regionalMask)
+ 
+         // Apply gate if provided
+         if let mod = modParams, !mod.isEmpty {
+diff --git a/Sources/Flux2Core/Transformer/Flux2Transformer.swift b/Sources/Flux2Core/Transformer/Flux2Transformer.swift
+--- a/Sources/Flux2Core/Transformer/Flux2Transformer.swift
++++ b/Sources/Flux2Core/Transformer/Flux2Transformer.swift
+@@ -126,8 +126,40 @@
+         timestep: MLXArray,
+         guidance: MLXArray? = nil,
+         imgIds: MLXArray,
+-        txtIds: MLXArray
++        txtIds: MLXArray,
++        regionalMask: MLXArray? = nil
+     ) -> MLXArray {
++        forward(hiddenStates: hiddenStates, encoderHiddenStates: encoderHiddenStates, timestep: timestep, guidance: guidance, imgIds: imgIds, txtIds: txtIds, regionalMask: regionalMask, executionCheckpoint: {})
++    }
++
++    public func callAsFunctionChecked(
++        hiddenStates: MLXArray,
++        encoderHiddenStates: MLXArray,
++        timestep: MLXArray,
++        guidance: MLXArray? = nil,
++        imgIds: MLXArray,
++        txtIds: MLXArray,
++        regionalMask: MLXArray? = nil,
++        executionCheckpoint: () throws -> Void
++    ) throws -> MLXArray {
++        guard regionalMask == nil || !gradientCheckpointing else {
++            throw Flux2Error.invalidConfiguration("Regional generation is inference-only")
++        }
++        return try forward(hiddenStates: hiddenStates, encoderHiddenStates: encoderHiddenStates, timestep: timestep, guidance: guidance, imgIds: imgIds, txtIds: txtIds, regionalMask: regionalMask, executionCheckpoint: executionCheckpoint)
++    }
++
++    private func forward(
++        hiddenStates: MLXArray,
++        encoderHiddenStates: MLXArray,
++        timestep: MLXArray,
++        guidance: MLXArray? = nil,
++        imgIds: MLXArray,
++        txtIds: MLXArray,
++        regionalMask: MLXArray? = nil,
++        executionCheckpoint: () throws -> Void
++    ) rethrows -> MLXArray {
++        try executionCheckpoint()
++        precondition(regionalMask == nil || !gradientCheckpointing, "Region is inference-only")
+         Flux2Debug.verbose("=== Transformer Forward ===")
+         Flux2Debug.verbose("hiddenStates: \(hiddenStates.shape)")
+         Flux2Debug.verbose("encoderHiddenStates: \(encoderHiddenStates.shape)")
+@@ -166,6 +198,7 @@
+         let txtModFlat = txtMod.flatMap { [$0.shift, $0.scale, $0.gate] }
+ 
+         for (blockIdx, block) in transformerBlocks.enumerated() {
++            try executionCheckpoint()
+             Flux2Debug.verbose("Double-stream block \(blockIdx)")
+ 
+             if gradientCheckpointing {
+@@ -215,7 +248,8 @@
+                     temb: temb,
+                     rotaryEmb: ropeEmb,
+                     imgModParams: imgMod,
+-                    txtModParams: txtMod
++                    txtModParams: txtMod,
++                    regionalMask: regionalMask
+                 )
+ 
+                 imgHS = newImg
+@@ -229,6 +263,7 @@
+                 memoryOptimization.evalFrequency > 0 &&
+                 (blockIdx + 1) % memoryOptimization.evalFrequency == 0 {
+                 eval(imgHS, txtHS)
++                try executionCheckpoint()
+                 if memoryOptimization.clearCacheOnEval {
+                     MLX.Memory.clearCache()
+                 }
+@@ -257,6 +292,7 @@
+         let singleModFlat = singleMod.flatMap { [$0.shift, $0.scale, $0.gate] }
+ 
+         for (blockIdx, block) in singleTransformerBlocks.enumerated() {
++            try executionCheckpoint()
+             if gradientCheckpointing {
+                 // Gradient checkpointing: same pattern as double-stream blocks
+                 let paramTemplate = block.trainableParameters()
+@@ -295,7 +331,8 @@
+                     encoderHiddenStates: nil,
+                     temb: temb,
+                     rotaryEmb: ropeEmb,
+-                    modParams: singleMod
++                    modParams: singleMod,
++                    regionalMask: regionalMask
+                 )
+             }
+ 
+@@ -305,6 +342,7 @@
+                 memoryOptimization.evalFrequency > 0 &&
+                 (blockIdx + 1) % memoryOptimization.evalFrequency == 0 {
+                 eval(combinedHS)
++                try executionCheckpoint()
+                 if memoryOptimization.clearCacheOnEval {
+                     MLX.Memory.clearCache()
+                 }
+diff --git a/Sources/Flux2Core/Transformer/Flux2TransformerBlock.swift b/Sources/Flux2Core/Transformer/Flux2TransformerBlock.swift
+--- a/Sources/Flux2Core/Transformer/Flux2TransformerBlock.swift
++++ b/Sources/Flux2Core/Transformer/Flux2TransformerBlock.swift
+@@ -83,7 +83,8 @@
+         temb: MLXArray,
+         rotaryEmb: (cos: MLXArray, sin: MLXArray)? = nil,
+         imgModParams: [ModulationParams]? = nil,
+-        txtModParams: [ModulationParams]? = nil
++        txtModParams: [ModulationParams]? = nil,
++        regionalMask: MLXArray? = nil
+     ) -> (encoderHiddenStates: MLXArray, hiddenStates: MLXArray) {
+         // Store residuals
+         let residualImg = hiddenStates
+@@ -109,7 +110,8 @@
+         let (imgAttnOut, txtAttnOut) = attn(
+             hiddenStates: imgNorm,
+             encoderHiddenStates: txtNorm,
+-            rotaryEmb: rotaryEmb
++            rotaryEmb: rotaryEmb,
++            regionalMask: regionalMask
+         )
+ 
+         // Apply gate and add residual
+diff --git a/Sources/FluxTextEncoders/Embeddings/KleinEmbeddingExtractor.swift b/Sources/FluxTextEncoders/Embeddings/KleinEmbeddingExtractor.swift
+--- a/Sources/FluxTextEncoders/Embeddings/KleinEmbeddingExtractor.swift
++++ b/Sources/FluxTextEncoders/Embeddings/KleinEmbeddingExtractor.swift
+@@ -161,6 +161,22 @@
+         return prompt
+     }
+ 
++    /// Region keeps each raw record intact: ordinary Klein may clean/truncate text,
++    /// but an explicit spatial composition must not silently lose its object prompt.
++    public func validateRegionalPrompt(_ prompt: String) throws {
++        guard !prompt.contains("[IMG]") else {
++            throw KleinEmbeddingError.tokenizerError("Region prompts cannot contain [IMG].")
++        }
++        let formatted = formatQwen3ChatTemplate(userMessage: prompt, addGenerationPrompt: true)
++        let tokens = tokenizer.encode(text: formatted)
++        guard Data(tokenizer.decode(tokens: tokens, skipSpecialTokens: false).utf8) == Data(formatted.utf8) else {
++            throw KleinEmbeddingError.tokenizerError("Region tokenization must preserve the exact prompt text.")
++        }
++        guard tokens.count <= KleinConfig.maxSequenceLength else {
++            throw KleinEmbeddingError.tokenizerError("A Region prompt exceeds the native 512-token record. Shorten the main, background, or object prompt.")
++        }
++    }
++
+     /// Get token IDs for Klein format (useful for debugging/comparison)
+     public func getKleinTokenIds(
+         prompt: String,
+diff --git a/Sources/FluxTextEncoders/FluxTextEncoders.swift b/Sources/FluxTextEncoders/FluxTextEncoders.swift
+--- a/Sources/FluxTextEncoders/FluxTextEncoders.swift
++++ b/Sources/FluxTextEncoders/FluxTextEncoders.swift
+@@ -1063,6 +1063,12 @@
+         return try extractor.extractKleinEmbeddings(prompt: prompt, maxLength: maxLength)
+     }
+     
++    /// Validate an exact Region record using the currently loaded native tokenizer.
++    public func validateKleinRegionalPrompt(_ prompt: String) throws {
++        guard let extractor = kleinExtractor else { throw FluxEncoderError.kleinNotLoaded }
++        try extractor.validateRegionalPrompt(prompt)
++    }
++
+     /// Get Klein-format token IDs for debugging/comparison with Python
+     public func getKleinTokenIds(
+         prompt: String,

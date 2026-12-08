@@ -1,0 +1,44 @@
+diff --git a/Sources/FluxTextEncoders/Model/Qwen3/Qwen3Model.swift b/Sources/FluxTextEncoders/Model/Qwen3/Qwen3Model.swift
+--- a/Sources/FluxTextEncoders/Model/Qwen3/Qwen3Model.swift
++++ b/Sources/FluxTextEncoders/Model/Qwen3/Qwen3Model.swift
+@@ -357,15 +357,7 @@
+         FluxDebug.log("Loading Qwen3 weights from \(safetensorFiles.count) safetensor files...")
+ 
+         // Load weights
+-        var allWeights: [String: MLXArray] = [:]
+-
+-        for filename in safetensorFiles {
+-            let filePath = "\(modelPath)/\(filename)"
+-            let weights = try loadArrays(url: URL(fileURLWithPath: filePath))
+-            for (key, value) in weights {
+-                allWeights[key] = value
+-            }
+-        }
++        let allWeights = try loadWeightArrays(from: modelPath, safetensorFiles: safetensorFiles)
+ 
+         // Apply weights to model
+         try model.loadWeights(allWeights)
+@@ -380,6 +372,23 @@
+         FluxDebug.log("Qwen3 model loaded successfully with \(allWeights.count) tensors")
+ 
+         return model
++    }
++
++    /// Read native payloads fully before they enter a GPU model evaluation.
++    static func loadWeightArrays(from modelPath: String, safetensorFiles: [String]) throws -> [String: MLXArray] {
++        var allWeights: [String: MLXArray] = [:]
++        for filename in safetensorFiles.sorted() {
++            let filePath = "\(modelPath)/\(filename)"
++            let weights = try loadArrays(url: URL(fileURLWithPath: filePath), stream: .cpu)
++            for key in weights.keys.sorted() {
++                guard let value = weights[key] else { continue }
++                // A CPU stream alone leaves file reads lazy; finish each read
++                // before retaining the tensor for the model's bulk evaluation.
++                eval(value)
++                allWeights[key] = value
++            }
++        }
++        return allWeights
+     }
+ 
+     private func loadWeights(_ weights: [String: MLXArray]) throws {

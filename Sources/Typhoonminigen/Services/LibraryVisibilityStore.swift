@@ -1,60 +1,64 @@
 import Foundation
 import Observation
 
-/// Owns which built-in Library preset cards + whole studios the user has "deleted".
-///
-/// The 200 recipes and 19 studios live in code (`PromptPresetLibrary`), so a delete is really a
-/// reversible HIDE: we persist a set of hidden ids and filter them out at query time. "Restore all"
-/// just clears the sets — nothing is ever destroyed. Mirrors `CustomPresetStore`'s hidden-chip half
-/// exactly (two `Set<String>` in UserDefaults, cleared by Remove-all-data).
+/// Hidden-library state uses a transactional JSON index. Legacy defaults are read once as
+/// the initial value; subsequent writers merge changes into the latest committed snapshot.
 @MainActor
 @Observable
 final class LibraryVisibilityStore {
     static let shared = LibraryVisibilityStore()
-
+    struct State: Codable {
+        var recipes: Set<String> = []
+        var studios: Set<String> = []
+    }
     private(set) var hiddenRecipeIDs: Set<String> = []
     private(set) var hiddenStudioIDs: Set<String> = []
-
-    private static let recipeKey = "hiddenLibraryRecipeIDs"
-    private static let studioKey = "hiddenLibraryStudioIDs"
-
-    init() {
-        hiddenRecipeIDs = Set(UserDefaults.standard.array(forKey: Self.recipeKey) as? [String] ?? [])
-        hiddenStudioIDs = Set(UserDefaults.standard.array(forKey: Self.studioKey) as? [String] ?? [])
+    private var rawLastError: String?
+    private(set) var lastErrorMessage: L10n.Message?
+    var lastError: String? {
+        get { lastErrorMessage.map(L10n.tr) ?? rawLastError }
+        set { rawLastError = newValue; lastErrorMessage = nil }
     }
-
-    /// How many separate things are hidden — drives the "Restore all (N)" affordance. A whole-studio
-    /// hide counts once (not once per member card).
+    private func setLastError(_ message: L10n.Message) { rawLastError = nil; lastErrorMessage = message }
+    private let fileURL: URL
+    private let legacy: State
+    private let checkpoint: (String) throws -> Void
+    init(defaults: UserDefaults = AppRuntime.defaults,
+         fileURL: URL = AppPaths.appSupport.appendingPathComponent("library-visibility.json"),
+         checkpoint: @escaping (String) throws -> Void = { _ in }) {
+        self.fileURL = fileURL; self.checkpoint = checkpoint
+        legacy = State(recipes: Set(defaults.array(forKey: "hiddenLibraryRecipeIDs") as? [String] ?? []),
+                       studios: Set(defaults.array(forKey: "hiddenLibraryStudioIDs") as? [String] ?? []))
+        do { apply(try StoredJSON.read(State.self, at: fileURL, fallback: legacy)) }
+        catch { apply(legacy); setLastError(L10n.errorMessage(error)) }
+    }
+    private func apply(_ state: State) {
+        hiddenRecipeIDs = Set(state.recipes.map(ImportedPresetCatalog.canonicalID))
+        hiddenStudioIDs = state.studios
+    }
+    @discardableResult private func mutate(_ edit: (inout State) -> Void) -> Bool {
+        do {
+            apply(try StoredJSON.mutate(at: fileURL, fallback: legacy, checkpoint: checkpoint) { state in
+                state.recipes = Set(state.recipes.map(ImportedPresetCatalog.canonicalID))
+                edit(&state)
+                state.recipes = Set(state.recipes.map(ImportedPresetCatalog.canonicalID))
+                return []
+            })
+            lastError = nil; return true
+        } catch { setLastError(L10n.errorMessage(error)); return false }
+    }
     var totalHiddenCount: Int { hiddenRecipeIDs.count + hiddenStudioIDs.count }
-
-    func hideRecipe(_ id: String) { hiddenRecipeIDs.insert(id); persistRecipes() }
-    func hideStudio(_ id: String) { hiddenStudioIDs.insert(id); persistStudios() }
-
-    /// "Delete all" — the user chose a FULLY empty Library, so hide every built-in card AND every
-    /// studio section. Only "Restore all" brings them back.
-    func hideEverything() {
-        hiddenRecipeIDs = Set(PromptPresetLibrary.recipes.map(\.id))
-        hiddenStudioIDs = Set(PromptPresetLibrary.studios.map(\.id))
-        persistRecipes(); persistStudios()
+    @discardableResult func hideRecipe(_ id: String) -> Bool { mutate { $0.recipes.insert(id) } }
+    @discardableResult func hideStudio(_ id: String) -> Bool { mutate { $0.studios.insert(id) } }
+    @discardableResult func hideEverything() -> Bool {
+        mutate { $0.recipes = Set(PromptPresetLibrary.recipes.map(\.id)); $0.studios = Set(PromptPresetLibrary.studios.map(\.id)) }
     }
-
-    /// Bring back everything — the guaranteed recovery, always reachable from the header.
-    func restoreAll() {
-        hiddenRecipeIDs = []; hiddenStudioIDs = []
-        persistRecipes(); persistStudios()
-    }
-
-    /// Drop in-memory state for Remove-all-data. Does NOT re-persist (the wipe already cleared both
-    /// UserDefaults keys); a write here would resurrect them — same rationale as `CustomPresetStore.reset`.
-    func reset() { hiddenRecipeIDs = []; hiddenStudioIDs = [] }
-
-    private func persistRecipes() { UserDefaults.standard.set(Array(hiddenRecipeIDs), forKey: Self.recipeKey) }
-    private func persistStudios() { UserDefaults.standard.set(Array(hiddenStudioIDs), forKey: Self.studioKey) }
+    @discardableResult func restoreAll() -> Bool { mutate { $0 = State() } }
 }
 
 /// Single lookup surface the Library reads through — built-in cards/studios minus the user's hidden
-/// set (Task 1), plus the user's own custom cards (Task 2). Mirrors `PresetCatalog` for chips so both
-/// features ride one accessor.
+/// set, plus the user's own custom cards. Mirrors `PresetCatalog` for chips so both features ride
+/// one accessor.
 @MainActor
 enum LibraryCatalog {
     /// Studios shown in the selector: built-ins the user hasn't deleted, PLUS any studio that holds

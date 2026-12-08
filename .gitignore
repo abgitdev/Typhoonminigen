@@ -72,3 +72,76 @@ id_ed25519
 # Icon source assets in tools/ ARE tracked (the *.png rule above is for generated images)
 !tools/*.png
 *.profraw
+
+# Private project context and assistant state. Keep these local to this checkout.
+# The tools write build logs, check results and test fixtures under /.local-work/.
+/AGENTS.md
+/.local-work/
+/.hosted-runner
+/.codex-local/
+/.codex/
+/MEMORY.md
+/MEMORY.local.md
+
+# Ignore entire private trees, including files whose names do not contain "audit".
+# Keep these AFTER the public screenshot exceptions above.
+/docs/audit-*/
+/docs/audits/
+/docs/private/
+/.private/
+/private/
+/personal/
+/local-data/
+/logs/
+/backups/
+/attachments/
+/transcripts/
+/conversations/
+/chat-exports/
+/session-logs/
+Pasted text*.txt
+rollout-*.jsonl
+
+# Credentials and private signing material (never use real secrets as test fixtures).
+.secrets/
+/secrets/
+/credentials/
+/auth.json
+/token.json
+/tokens.json
+.netrc
+*.pem
+*.pfx
+*.keychain
+*.keychain-db
+credentials*.json
+secrets*.json
+hf_token*
+
+# Accidental copies of app-owned training/library data, not bundled source assets.
+/LoRAs/
+/Training/
+/Workshops/
+/Runs/
+/Datasets/
+custom-recipes*.json
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.db-wal
+*.db-shm
+
+# .gitignore does not protect tracked files or forced adds. Before every commit,
+# review the exact staged paths and diff for secrets, personal data, and local notes.
+
+# Private external model connection records (bookmarks and source paths).
+external-models.json
+# Private model setup journal, migration backup, and app-owned transfer staging.
+model-setup.json
+external-models.json.v1-backup
+.typhoon-downloads/
+.typhoon-imports/
+
+# Private local owner renders
+/prompts-for-owner/

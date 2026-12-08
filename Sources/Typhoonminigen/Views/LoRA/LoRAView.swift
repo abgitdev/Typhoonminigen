@@ -24,54 +24,54 @@ struct LoRAView: View {
                     Button { showMerge = true } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "arrow.triangle.merge").font(.system(size: 12))
-                            Text("Merge…")
+                            Text(L10n.tr("Merge…"))
                         }
                     }
                     .buttonStyle(FxSecondaryButtonStyle(height: 32))
                     .disabled(mergeableCount < 2)
                     .opacity(mergeableCount < 2 ? 0.5 : 1)
-                    .help("Combine two or more same-tier adapters into one file — average checkpoints (1/n each) or flatten a tuned stack. Always writes a NEW file.")
+                    .help(L10n.tr("Combine two or more same-tier adapters into one file — average checkpoints (1/n each) or flatten a tuned stack. Always writes a NEW file."))
                     Button { showURLImport = true } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "link").font(.system(size: 12))
-                            Text("Import from URL")
+                            Text(L10n.tr("Import from URL"))
                         }
                     }
                     .buttonStyle(FxSecondaryButtonStyle(height: 32))
-                    .help("Paste a Hugging Face repo or file link — compatibility is checked from the file's header BEFORE the download starts")
+                    .help(L10n.tr("Paste a Hugging Face repo or file link — compatibility is checked from the file's header BEFORE the download starts"))
                     Button { vm.importLoRA() } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "square.and.arrow.up").font(.system(size: 12))
-                            Text("Import .safetensors")
+                            Text(L10n.tr("Import .safetensors"))
                         }
                     }
                     .buttonStyle(FxSecondaryButtonStyle(height: 32, accentText: true))
-                    .help("Copy a LoRA adapter into the app — it must be trained for Klein 9B (dim 4096) or Klein 4B (dim 3072)")
+                    .help(L10n.tr("Copy a LoRA adapter into the app — it must be trained for Klein 9B (dim 4096) or Klein 4B (dim 3072)"))
                 }
 
-                Text("Only standard LoRA files load — the diffusers lora_A/lora_B layout (e.g. ai-toolkit LoRA mode). LoKr / LoHa / LyCORIS, kohya-format, and FLUX.1 / Dev adapters won't work. It must also match its Klein tier — 9B = dim 4096, 4B = dim 3072 (not interchangeable). Any trigger word is added to the prompt automatically at generation time.")
+                Text(L10n.tr("Only standard LoRA files load — the diffusers lora_A/lora_B layout (e.g. ai-toolkit LoRA mode). LoKr / LoHa / LyCORIS, kohya-format, and FLUX.1 / Dev adapters won't work. It must also match its Klein tier — 9B = dim 4096, 4B = dim 3072 (not interchangeable). Any trigger word is added to the prompt automatically at generation time."))
                     .font(.fx(12)).foregroundStyle(Color.fxText3)
                     .fixedSize(horizontal: false, vertical: true).lineSpacing(2)
                     .frame(maxWidth: 620, alignment: .leading)
                     .padding(.top, 8).padding(.bottom, 18)
 
                 HStack {
-                    Text("INSTALLED").font(.fx(11, weight: .semibold)).tracking(0.5).foregroundStyle(Color.fxText3)
+                    Text(L10n.tr("INSTALLED")).font(.fx(11, weight: .semibold)).tracking(0.5).foregroundStyle(Color.fxText3)
                     Spacer()
-                    Text("\(vm.items.count) \(vm.items.count == 1 ? "adapter" : "adapters")")
+                    Text(L10n.tr("Adapters: \(vm.items.count)"))
                         .font(.fxMono(11)).foregroundStyle(Color.fxText3)
                 }
                 .padding(.bottom, 12)
 
                 if vm.items.isEmpty {
-                    Text("No adapters. Import a .safetensors for Klein 9B or Klein 4B.")
+                    Text(L10n.tr("No adapters. Import a .safetensors for Klein 9B or Klein 4B."))
                         .font(.fx(12)).foregroundStyle(Color.fxText3)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.bottom, 14)
                 } else {
                     // ONE ledger build per body pass — `loraUsage` is a computed property that
-                    // scans EVERY gallery record; subscripting it per row multiplied that full
-                    // scan by the adapter count.
+                    // scans EVERY gallery record, so subscripting it per row would repeat that
+                    // full scan once per adapter.
                     let usage = galleryVM?.loraUsage ?? [:]
                     ForEach(vm.items) { item in
                         LoRARow(item: item, vm: vm,
@@ -95,7 +95,7 @@ struct LoRAView: View {
             .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Color.fxBg)
+        .fxPageBackground()
         .task { vm.reload(); galleryVM?.reload() }   // fresh usage counts each visit
         .sheet(item: $bakeItem) { item in
             BakeSheet(vm: vm, item: item) { bakeItem = nil }
@@ -131,7 +131,7 @@ private struct LoRARow: View {
     /// "Added 3 Jul 2026 · Hugging Face: user/repo" — the identity-card caption under the tags.
     private var cardLine: String {
         var parts: [String] = []
-        if let a = item.addedAt { parts.append("Added " + a.formatted(date: .abbreviated, time: .omitted)) }
+        if let a = item.addedAt { parts.append(L10n.tr("Added ") + L10n.date(a, date: .abbreviated, time: .omitted)) }
         if let p = item.provenance { parts.append(p) }
         return parts.joined(separator: " · ")
     }
@@ -144,11 +144,11 @@ private struct LoRARow: View {
                     Text(item.fileName).font(.fxMono(12.5)).foregroundStyle(Color.fxText).lineLimit(1)
                     HStack(spacing: 8) {
                         if item.isCompatible {
-                            HStack(spacing: 6) { FxDot(tone: .ok, size: 7); Text("for \(item.tier?.shortName ?? "Klein")") }.fxPillOk()
-                                .help("Built for \(item.tier?.shortName ?? "Klein"). It's selectable on the Generate tab only while that model is the active tier.")
+                            HStack(spacing: 6) { FxDot(tone: .ok, size: 7); Text(L10n.tr("for \(item.tier?.shortName ?? "Klein")")) }.fxPillOk()
+                                .help(L10n.tr("Built for \(item.tier?.shortName ?? "Klein"). It's selectable on the Generate tab only while that model is the active tier."))
                         } else {
                             HStack(spacing: 6) {
-                                FxDot(tone: .amber, size: 7); Text("incompatible")
+                                FxDot(tone: .amber, size: 7); Text(L10n.tr("incompatible"))
                             }
                             .font(.fxMono(11)).foregroundStyle(Color.fxAccent)
                             .padding(.vertical, 4).padding(.horizontal, 9)
@@ -158,20 +158,24 @@ private struct LoRARow: View {
                         tag(item.note)
                         tag(fileSize)
                         if let d = item.defaultScale {
-                            tag(String(format: "default \u{00D7}%.2f", d))
+                            tag(L10n.tr("default ×\(d, specifier: "%.2f")"))
                         }
                         if let usage, usage.count > 0 {
                             Button { onShowRenders() } label: {
                                 HStack(spacing: 5) {
                                     Image(systemName: "photo.stack").font(.system(size: 9))
-                                    Text("\(usage.count) render\(usage.count == 1 ? "" : "s")")
+                                    Text((usage.count == 1
+                                        ? L10n.tr("\(usage.count) render")
+                                        : L10n.tr("\(usage.count) renders")))
                                 }
                                 .font(.fxMono(10.5)).foregroundStyle(Color.fxAccent)
                                 .padding(.vertical, 4).padding(.horizontal, 9)
                                 .background(Color.fxAccentSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                             }
                             .buttonStyle(.plain)
-                            .help("Used in \(usage.count) gallery render\(usage.count == 1 ? "" : "s"), last on \(usage.lastUsed.formatted(date: .abbreviated, time: .omitted)). Click to see them in the Gallery.")
+                            .help((usage.count == 1
+                                ? L10n.tr("Used in \(usage.count) gallery render, last on \(L10n.date(usage.lastUsed, date: .abbreviated, time: .omitted)). Click to see them in the Gallery.")
+                                : L10n.tr("Used in \(usage.count) gallery renders, last on \(L10n.date(usage.lastUsed, date: .abbreviated, time: .omitted)). Click to see them in the Gallery.")))
                         }
                     }
                     if !cardLine.isEmpty {
@@ -183,80 +187,87 @@ private struct LoRARow: View {
                 if ModelCardStore.exists(forLibraryFile: item.fileName) {
                     Button { onCard() } label: { Image(systemName: "doc.text") }
                         .buttonStyle(FxIconButtonStyle())
-                        .help("About this LoRA — the model card snapshotted when it was published: recipe, loss curve and validation images. Exportable as a shareable package")
+                        .help(L10n.tr("About this LoRA — the model card snapshotted when it was published: recipe, loss curve and validation images. Exportable as a shareable package"))
                 }
                 if item.isCompatible {
                     Button { onBake() } label: { Image(systemName: "wand.and.stars") }
                         .buttonStyle(FxIconButtonStyle())
                         .disabled(vm.editBusy)
-                        .help("Bake a strength into a copy — e.g. write a file whose 1.00 equals this adapter at 0.80, so it behaves at default strength everywhere (ComfyUI too). The original is untouched")
+                        .help(L10n.tr("Bake a strength into a copy — e.g. write a file whose 1.00 equals this adapter at 0.80, so it behaves at default strength everywhere (ComfyUI too). The original is untouched"))
                 }
                 Button { vm.revealInFinder(item) } label: { Image(systemName: "folder") }
                     .buttonStyle(FxIconButtonStyle())
-                    .help("Show this adapter's .safetensors file in Finder")
+                    .help(L10n.tr("Show this adapter's .safetensors file in Finder"))
                 Button { confirmDelete = true } label: { Image(systemName: "trash") }
                     .buttonStyle(FxIconButtonStyle(destructive: true))
-                    .help("Delete the adapter file from disk — permanent, no Trash (asks for confirmation). If it's selected on the Generate tab it will be deactivated")
+                    .help(L10n.tr("Delete the adapter file from disk — permanent, no Trash (asks for confirmation). If it's selected on the Generate tab it will be deactivated"))
                     .confirmationDialog(
-                        "Delete \u{201C}\(item.fileName)\u{201D}?",
+                        L10n.tr("Delete \u{201C}\(item.fileName)\u{201D}?"),
                         isPresented: $confirmDelete, titleVisibility: .visible
                     ) {
-                        Button("Delete", role: .destructive) { vm.delete(item) }
-                        Button("Cancel", role: .cancel) {}
+                        Button(L10n.tr("Delete"), role: .destructive) { vm.delete(item) }
+                        Button(L10n.tr("Cancel"), role: .cancel) {}
                     } message: {
                         // Queue-aware: deleting the file doesn't touch the queue, so pending
                         // items that reference this adapter will fail when their render starts.
-                        Text("The .safetensors file is removed from disk immediately — there is no Trash to recover it from."
+                        Text(L10n.tr("The .safetensors file is removed from disk immediately — there is no Trash to recover it from.")
                              + (vm.queueUsesAdapter?(item.fileName) == true
-                                ? " N.B. queued render(s) still reference this adapter — they will fail at start."
+                                ? L10n.tr(" N.B. queued render(s) still reference this adapter — they will fail at start.")
                                 : ""))
                     }
             }
 
             if item.isCompatible {
                 VStack(alignment: .leading, spacing: 7) {
-                    Text("Trigger word").fxLabel()
+                    Text(L10n.tr("Trigger word")).fxLabel()
                     HStack(spacing: 10) {
-                        TextField("this LoRA's own trigger phrase (optional)", text: $triggerText)
+                        TextField(L10n.tr("this LoRA's own trigger phrase (optional)"), text: $triggerText)
                             .textFieldStyle(.plain)
                             .font(.fxMono(13)).foregroundStyle(Color.fxText)
                             .onSubmit { vm.setTrigger(triggerText, for: item) }
                             .padding(.vertical, 8).padding(.horizontal, 12)
                             .fxInsetField(radius: 9)
-                            .help("This LoRA's trigger phrase (from its HuggingFace page) — auto-added to the prompt whenever the LoRA is active. Press Return or Save to store it; leave empty if the LoRA needs none")
-                        Button("Save") { vm.setTrigger(triggerText, for: item) }
+                            .help(L10n.tr("This LoRA's trigger phrase (from its HuggingFace page) — auto-added to the prompt whenever the LoRA is active. Press Return or Save to store it; leave empty if the LoRA needs none"))
+                        Button(L10n.tr("Save")) { vm.setTrigger(triggerText, for: item) }
                             .buttonStyle(FxPrimaryButtonStyle(height: 30))
                             .disabled(triggerText == item.trigger)
                             .opacity(triggerText == item.trigger ? 0.5 : 1)
-                            .help("Saved per adapter — auto-added to the prompt whenever this LoRA is active")
+                            .help(L10n.tr("Saved per adapter — auto-added to the prompt whenever this LoRA is active"))
                         Button { vm.copyTrigger(item) } label: { Image(systemName: "doc.on.doc") }
                             .buttonStyle(FxIconButtonStyle())
                             .disabled(item.trigger.isEmpty)
                             .opacity(item.trigger.isEmpty ? 0.4 : 1)
-                            .help("Copy this LoRA's trigger word to the clipboard")
+                            .help(L10n.tr("Copy this LoRA's trigger word to the clipboard"))
                     }
-                    Text("The LoRA's trigger word (from its HuggingFace page). It's added to the prompt automatically.")
-                        .font(.fx(11)).foregroundStyle(Color.fxText3)
+                    HStack(spacing: 10) {
+                        Text(item.usesMetadataTrigger ? L10n.tr("Using adapter metadata")
+                             : (item.trigger.isEmpty ? L10n.tr("Trigger disabled") : L10n.tr("Custom trigger")))
+                            .font(.fx(11)).foregroundStyle(Color.fxText3)
+                        Spacer()
+                        Button(L10n.tr("Use metadata trigger")) { vm.resetTriggerToMetadata(for: item) }
+                            .buttonStyle(FxSecondaryButtonStyle(height: 26))
+                            .disabled(item.usesMetadataTrigger)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 7) {
-                    Text("Description").fxLabel()
+                    Text(L10n.tr("Description")).fxLabel()
                     HStack(spacing: 10) {
-                        TextField("what this adapter does, when to use it (optional)", text: $aboutText)
+                        TextField(L10n.tr("what this adapter does, when to use it (optional)"), text: $aboutText)
                             .textFieldStyle(.plain)
                             .font(.fx(12.5)).foregroundStyle(Color.fxText)
                             .onSubmit { vm.setAbout(aboutText, for: item) }
                             .padding(.vertical, 8).padding(.horizontal, 12)
                             .fxInsetField(radius: 9)
-                            .help("Your own note — \u{201C}my product shots, photoreal, pairs well with studio prompts\u{201D}. Press Return or Save to store it")
-                        Button("Save") { vm.setAbout(aboutText, for: item) }
+                            .help(L10n.tr("Your own note — \u{201C}my product shots, photoreal, pairs well with studio prompts\u{201D}. Press Return or Save to store it"))
+                        Button(L10n.tr("Save")) { vm.setAbout(aboutText, for: item) }
                             .buttonStyle(FxPrimaryButtonStyle(height: 30))
                             .disabled(aboutText == item.about)
                             .opacity(aboutText == item.about ? 0.5 : 1)
-                            .help("Saved per adapter — shown here so a dozen variants stay distinguishable")
+                            .help(L10n.tr("Saved per adapter — shown here so a dozen variants stay distinguishable"))
                     }
                     HStack(spacing: 10) {
-                        Text("Default strength").fxLabel()
+                        Text(L10n.tr("Default strength")).fxLabel()
                         TextField("1.00", text: $scaleText)
                             .textFieldStyle(.plain)
                             .frame(width: 48)
@@ -265,16 +276,16 @@ private struct LoRARow: View {
                             .onSubmit { vm.setDefaultScale(scaleText, for: item) }
                             .padding(.vertical, 6).padding(.horizontal, 8)
                             .fxInsetField(radius: 8)
-                        Button("Save") { vm.setDefaultScale(scaleText, for: item) }
+                        Button(L10n.tr("Save")) { vm.setDefaultScale(scaleText, for: item) }
                             .buttonStyle(FxSecondaryButtonStyle(height: 28))
                             .disabled(scaleText == storedScaleText)
                             .opacity(scaleText == storedScaleText ? 0.5 : 1)
                         if item.defaultScale != nil {
-                            Button("Clear") { vm.setDefaultScale("", for: item) }
+                            Button(L10n.tr("Clear")) { vm.setDefaultScale("", for: item) }
                                 .buttonStyle(FxGhostButtonStyle())
-                                .help("Back to 1.00 on add")
+                                .help(L10n.tr("Back to 1.00 on add"))
                         }
-                        Text("Pre-selected when you add this adapter in Generate. Recipes and remixes keep their own recorded strengths.")
+                        Text(L10n.tr("Pre-selected when you add this adapter in Generate. Recipes and remixes keep their own recorded strengths."))
                             .font(.fx(11)).foregroundStyle(Color.fxText3).lineLimit(2)
                     }
                 }
@@ -306,7 +317,7 @@ private struct LoRARow: View {
     private var fileSize: String {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: item.url.path),
               let size = attrs[.size] as? Int64 else { return "—" }
-        return ByteFormat.string(size)
+        return ByteFormat.string(size, locale: L10n.locale)
     }
 
     private func tag(_ text: String) -> some View {
@@ -326,9 +337,9 @@ private struct DropZoneImport: View {
         FxDropZone(isTargeted: isTargeted) {
             HStack(spacing: 8) {
                 Image(systemName: "square.and.arrow.up").font(.system(size: 16)).foregroundStyle(Color.fxText3.opacity(0.8))
-                (Text("Drop a ").foregroundColor(.fxText3)
-                 + Text(".safetensors").foregroundColor(.fxAccent)
-                 + Text(" here to add another adapter").foregroundColor(.fxText3))
+                (Text(L10n.tr("Drop a ")).foregroundColor(.fxText3)
+                 + Text(L10n.tr(".safetensors")).foregroundColor(.fxAccent)
+                 + Text(L10n.tr(" here to add another adapter")).foregroundColor(.fxText3))
                     .font(.fx(12))
             }
         }
@@ -337,14 +348,14 @@ private struct DropZoneImport: View {
             guard let provider = providers.first else { return false }
             fxResolveDroppedFileURL(provider) { url in
                 guard let url else {
-                    DispatchQueue.main.async { vm.lastAction = .error("Couldn't read the dropped item — drag a .safetensors FILE from Finder.") }
+                    DispatchQueue.main.async { vm.lastAction = .error(localized: "Couldn't read the dropped item — drag a .safetensors FILE from Finder.") }
                     return
                 }
                 DispatchQueue.main.async { vm.importLoRA(from: url) }
             }
             return true
         }
-        .help("Drop a .safetensors here — or click to choose one. Klein-architecture only: 9B = dim 4096, 4B = dim 3072; FLUX.1/Dev adapters won't load")
+        .help(L10n.tr("Drop a .safetensors here — or click to choose one. Klein-architecture only: 9B = dim 4096, 4B = dim 3072; FLUX.1/Dev adapters won't load"))
     }
 }
 
@@ -376,7 +387,7 @@ private struct BakeSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Text("Bake strength").font(.fx(14, weight: .semibold)).foregroundStyle(Color.fxText)
+                Text(L10n.tr("Bake strength")).font(.fx(14, weight: .semibold)).foregroundStyle(Color.fxText)
                 Spacer()
                 Button { onClose() } label: { Image(systemName: "xmark") }
                     .buttonStyle(FxIconButtonStyle())
@@ -387,11 +398,11 @@ private struct BakeSheet: View {
 
             VStack(alignment: .leading, spacing: 12) {
                 Text(item.fileName).font(.fxMono(12)).foregroundStyle(Color.fxText2).lineLimit(1)
-                Text("Writes a NEW copy whose effect at strength 1.00 equals this adapter at the strength below — so it behaves right at default strength here, in ComfyUI, or anywhere else. The metadata alpha/rank multiplier is folded in; the original file is never modified.")
+                Text(L10n.tr("Writes a NEW copy whose effect at strength 1.00 equals this adapter at the strength below — so it behaves right at default strength here, in ComfyUI, or anywhere else. The metadata alpha/rank multiplier is folded in; the original file is never modified."))
                     .font(.fx(12)).foregroundStyle(Color.fxText3)
                     .fixedSize(horizontal: false, vertical: true).lineSpacing(2)
                 HStack(spacing: 10) {
-                    Text("Strength").fxLabel()
+                    Text(L10n.tr("Strength")).fxLabel()
                     TextField("0.80", text: $strengthText)
                         .textFieldStyle(.plain)
                         .frame(width: 52)
@@ -399,11 +410,11 @@ private struct BakeSheet: View {
                         .font(.fxMono(13)).foregroundStyle(Color.fxText)
                         .padding(.vertical, 7).padding(.horizontal, 9)
                         .fxInsetField(radius: 8)
-                    Text("0.05 – 1.5, e.g. 0.8 if it mutates at 1.0")
+                    Text(L10n.tr("0.05 – 1.5, e.g. 0.8 if it mutates at 1.0"))
                         .font(.fx(11)).foregroundStyle(Color.fxText3)
                 }
                 HStack(spacing: 6) {
-                    Text("Output:").font(.fx(11)).foregroundStyle(Color.fxText3)
+                    Text(L10n.tr("Output:")).font(.fx(11)).foregroundStyle(Color.fxText3)
                     Text(outputName).font(.fxMono(11)).foregroundStyle(Color.fxAccent).lineLimit(1)
                 }
             }
@@ -413,9 +424,9 @@ private struct BakeSheet: View {
             Divider().overlay(Color.fxBorder)
             HStack {
                 Spacer()
-                Button("Cancel") { onClose() }
+                Button(L10n.tr("Cancel")) { onClose() }
                     .buttonStyle(FxSecondaryButtonStyle(height: 32))
-                Button("Write baked copy") {
+                Button(L10n.tr("Write baked copy")) {
                     if let s = strength { vm.bake(item, strength: s) }
                     onClose()
                 }
@@ -426,7 +437,7 @@ private struct BakeSheet: View {
             .padding(.horizontal, 16).padding(.vertical, 12)
         }
         .frame(width: 480, height: 300)
-        .background(Color.fxBg)
+        .fxPageBackground()
     }
 }
 
@@ -449,14 +460,17 @@ private struct MergeSheet: View {
     private var lockedTier: ModelTier? { selectedItems.first?.tier }
     private var canMerge: Bool {
         selected.count >= 2 && !vm.editBusy
-            && selectedItems.allSatisfy { Float((scales[$0.fileName] ?? "").replacingOccurrences(of: ",", with: ".")) != nil }
+            && selectedItems.allSatisfy {
+                guard let value = Float((scales[$0.fileName] ?? "").replacingOccurrences(of: ",", with: ".")) else { return false }
+                return SafetensorsInspector.validStrength(value)
+            }
             && !outputName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Text("Merge adapters").font(.fx(14, weight: .semibold)).foregroundStyle(Color.fxText)
+                Text(L10n.tr("Merge adapters")).font(.fx(14, weight: .semibold)).foregroundStyle(Color.fxText)
                 if let tier = lockedTier {
                     Text(tier.shortName).font(.fxMono(11)).foregroundStyle(Color.fxAccent)
                 }
@@ -469,9 +483,11 @@ private struct MergeSheet: View {
             Divider().overlay(Color.fxBorder)
 
             VStack(alignment: .leading, spacing: 10) {
-                Text("Pick two or more adapters of the SAME tier. Strengths prefill to 1/n — the classic way to average neighboring checkpoints; adjust them to flatten a tuned stack instead. A NEW file is written; the sources stay untouched.")
+                Text(L10n.tr("Pick two or more adapters of the SAME tier. Strengths prefill to 1/n — the classic way to average neighboring checkpoints; adjust them to flatten a tuned stack instead. A NEW file is written; the sources stay untouched."))
                     .font(.fx(12)).foregroundStyle(Color.fxText3)
                     .fixedSize(horizontal: false, vertical: true).lineSpacing(2)
+                Text(L10n.tr("Each strength must be a finite number from 0 to 1.5."))
+                    .font(.fx(11)).foregroundStyle(Color.fxText3)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(candidates) { item in
@@ -485,15 +501,15 @@ private struct MergeSheet: View {
 
             Divider().overlay(Color.fxBorder)
             HStack(spacing: 10) {
-                Text("Output").fxLabel()
-                TextField("merged file name", text: $outputName)
+                Text(L10n.tr("Output")).fxLabel()
+                TextField(L10n.tr("merged file name"), text: $outputName)
                     .textFieldStyle(.plain)
                     .font(.fxMono(12)).foregroundStyle(Color.fxText)
                     .padding(.vertical, 7).padding(.horizontal, 10)
                     .fxInsetField(radius: 8)
-                Button("Cancel") { onClose() }
+                Button(L10n.tr("Cancel")) { onClose() }
                     .buttonStyle(FxSecondaryButtonStyle(height: 32))
-                Button("Merge") {
+                Button(L10n.tr("Merge")) {
                     let sels = selectedItems.map { item in
                         (item: item,
                          scale: Float((scales[item.fileName] ?? "1").replacingOccurrences(of: ",", with: ".")) ?? 1.0)
@@ -508,7 +524,7 @@ private struct MergeSheet: View {
             .padding(.horizontal, 16).padding(.vertical, 12)
         }
         .frame(width: 600, height: 440)
-        .background(Color.fxBg)
+        .fxPageBackground()
     }
 
     @ViewBuilder private func mergeRow(_ item: LoRAItem) -> some View {
@@ -526,10 +542,10 @@ private struct MergeSheet: View {
             }
             .buttonStyle(.plain)
             .disabled(tierBlocked)
-            .help(tierBlocked ? "Different tier — 9B and 4B weights can't be combined" : "")
+            .help(tierBlocked ? L10n.tr("Different tier — 9B and 4B weights can't be combined") : "")
             Spacer()
             if isSelected {
-                Text("strength").font(.fx(11)).foregroundStyle(Color.fxText3)
+                Text(L10n.tr("strength")).font(.fx(11)).foregroundStyle(Color.fxText3)
                 TextField("", text: Binding(
                     get: { scales[item.fileName] ?? "" },
                     set: { scales[item.fileName] = $0 }
@@ -581,7 +597,7 @@ private struct ModelCardSheet: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "doc.text").font(.system(size: 13)).foregroundStyle(Color.fxAccent)
-                Text("About this LoRA").font(.fx(14, weight: .semibold)).foregroundStyle(Color.fxText)
+                Text(L10n.tr("About this LoRA")).font(.fx(14, weight: .semibold)).foregroundStyle(Color.fxText)
                 Text(item.fileName).font(.fxMono(11)).foregroundStyle(Color.fxText3).lineLimit(1)
                 Spacer()
                 Button { onClose() } label: { Image(systemName: "xmark") }
@@ -604,31 +620,31 @@ private struct ModelCardSheet: View {
                 }
             } else {
                 Spacer()
-                Text("No model card found for this adapter.")
+                Text(L10n.tr("No model card found for this adapter."))
                     .font(.fx(12)).foregroundStyle(Color.fxText3)
                 Spacer()
             }
 
             Divider().overlay(Color.fxBorder)
             HStack {
-                Text("Snapshotted when the checkpoint was published — it outlives the training run.")
+                Text(L10n.tr("Snapshotted when the checkpoint was published — it outlives the training run."))
                     .font(.fx(10.5)).foregroundStyle(Color.fxText3).lineLimit(1)
                 Spacer()
                 Button {
                     vm.exportPackage(item)
                 } label: {
-                    HStack(spacing: 6) { Image(systemName: "square.and.arrow.up"); Text("Export package…") }
+                    HStack(spacing: 6) { Image(systemName: "square.and.arrow.up"); Text(L10n.tr("Export package…")) }
                 }
                 .buttonStyle(FxSecondaryButtonStyle(height: 30, accentText: true))
                 .disabled(card == nil)
-                .help("Write a folder with the .safetensors, card.html and the validation images — everything needed to use this adapter elsewhere")
-                Button("Close") { onClose() }
+                .help(L10n.tr("Write a folder with the .safetensors, card.html and the validation images — everything needed to use this adapter elsewhere"))
+                Button(L10n.tr("Close")) { onClose() }
                     .buttonStyle(FxGhostButtonStyle(height: 30))
             }
             .padding(.horizontal, 16).padding(.vertical, 12)
         }
-        .frame(width: 620, height: 640)
-        .background(Color.fxBg)
+        .frame(width: 620, height: FxSheetSize.height(640))
+        .fxPageBackground()
         .onAppear { card = ModelCardStore.load(forLibraryFile: item.fileName) }
     }
 
@@ -641,30 +657,32 @@ private struct ModelCardSheet: View {
                     .background(Color.fxAccentSoft, in: Capsule())
             }
             Spacer()
-            Text("published \(card.publishedAt.formatted(date: .abbreviated, time: .omitted))")
+            Text(L10n.tr("published \(L10n.date(card.publishedAt, date: .abbreviated, time: .omitted))"))
                 .font(.fxMono(10)).foregroundStyle(Color.fxText3)
         }
     }
 
     private func recipeSection(_ card: TrainingModelCard) -> some View {
         FxFlowLayout(spacing: 18, lineSpacing: 10) {
-            info("Model", ModelTier(rawValue: card.tier)?.shortName ?? card.tier)
-            info("Published", card.publishedStep.map { "step \($0) / \(card.maxSteps)" } ?? "final (\(card.maxSteps) steps)")
-            info("Rank / Alpha", "\(card.rank) / \(Int(card.alpha))")
-            info("Learning rate", String(format: "%g", card.learningRate))
-            info("Resolution", "\(card.resolution)px")
-            info("Dataset", "\(card.imageCount) image\(card.imageCount == 1 ? "" : "s")"
-                 + (card.mirrored == true ? " (mirrored)" : ""))
-            info("DOP", card.dopEnabled ? "on (\(card.dopClass ?? "—"))" : "off")
-            info("Strength", item.defaultScale.map { String(format: "×%.2f", $0) } ?? "×1.00")
-            if let ws = card.workshopName { info("Workshop", ws) }
+            info(L10n.tr("Model"), ModelTier(rawValue: card.tier)?.shortName ?? card.tier)
+            info(L10n.tr("Published"), card.publishedStep.map { L10n.tr("step \($0) / \(card.maxSteps)") } ?? L10n.tr("final (\(card.maxSteps) steps)"))
+            info(L10n.tr("Rank / Alpha"), "\(card.rank) / \(Int(card.alpha))")
+            info(L10n.tr("Learning rate"), L10n.number(card.learningRate, specifier: "%g"))
+            info(L10n.tr("Resolution"), "\(card.resolution)px")
+            info(L10n.tr("Dataset"), (card.imageCount == 1
+                ? L10n.tr("\(card.imageCount) image")
+                : L10n.tr("\(card.imageCount) images"))
+                 + (card.mirrored == true ? L10n.tr(" (mirrored)") : ""))
+            info("DOP", card.dopEnabled ? L10n.tr("on (\(card.dopClass ?? "—"))") : L10n.tr("off"))
+            info(L10n.tr("Strength"), L10n.number(item.defaultScale ?? 1, specifier: "×%.2f"))
+            if let ws = card.workshopName { info(L10n.tr("Workshop"), ws) }
         }
         .fxCard(padding: 14)
     }
 
     private func lossSection(_ card: TrainingModelCard) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Loss curve").font(.fx(12, weight: .medium)).foregroundStyle(Color.fxText2)
+            Text(L10n.tr("Loss curve")).font(.fx(12, weight: .medium)).foregroundStyle(Color.fxText2)
             LossChart(values: card.lossHistory).frame(height: 110)
                 .background(Color.fxLogBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.fxBorder, lineWidth: 1))
@@ -674,7 +692,7 @@ private struct ModelCardSheet: View {
 
     private func validationSection(_ card: TrainingModelCard) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Validation images (step \(card.validationStep.map(String.init) ?? "—"))")
+            Text(L10n.tr("Validation images (step \(card.validationStep.map(String.init) ?? "—"))"))
                 .font(.fx(12, weight: .medium)).foregroundStyle(Color.fxText2)
             LazyVGrid(columns: columns, spacing: 10) {
                 ForEach(card.validation, id: \.fileName) { entry in
@@ -727,19 +745,19 @@ private struct URLImportSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Text("Import from Hugging Face").font(.fx(14, weight: .semibold)).foregroundStyle(Color.fxText)
+                Text(L10n.tr("Import from Hugging Face")).font(.fx(14, weight: .semibold)).foregroundStyle(Color.fxText)
                 Spacer()
                 Button { onClose() } label: { Image(systemName: "xmark") }
                     .buttonStyle(FxIconButtonStyle())
                     .keyboardShortcut(.cancelAction)
-                    .help(vm.urlDownloading ? "The download keeps running — the result shows on the LoRA tab" : "Close")
+                    .help(vm.urlDownloading ? L10n.tr("The download keeps running — the result shows on the LoRA tab") : L10n.tr("Close"))
             }
             .padding(.horizontal, 16).padding(.vertical, 12)
             Divider().overlay(Color.fxBorder)
 
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
-                    TextField("owner/repo or a huggingface.co link", text: $input)
+                    TextField(L10n.tr("owner/repo or a huggingface.co link"), text: $input)
                         .textFieldStyle(.plain)
                         .font(.fxMono(12)).foregroundStyle(Color.fxText)
                         .onSubmit {
@@ -752,8 +770,8 @@ private struct URLImportSheet: View {
                         }
                         .padding(.vertical, 8).padding(.horizontal, 12)
                         .fxInsetField(radius: 9)
-                        .help("A repo id (user/klein-loras), a repo page URL, or a direct .safetensors file link. Gated repos use your saved HF token")
-                    Button("Fetch") { vm.fetchRemoteList(input) }
+                        .help(L10n.tr("A repo id (user/klein-loras), a repo page URL, or a direct .safetensors file link. Gated repos use your saved HF token"))
+                    Button(L10n.tr("Fetch")) { vm.fetchRemoteList(input) }
                         .buttonStyle(FxSecondaryButtonStyle(height: 32, accentText: true))
                         .disabled(vm.urlBusy || vm.urlDownloading || input.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
@@ -777,11 +795,11 @@ private struct URLImportSheet: View {
                     VStack(alignment: .leading, spacing: 6) {
                         ProgressView(value: vm.urlProgress).tint(.fxAccent)
                         HStack {
-                            Text(vm.urlStatus ?? "Downloading…").font(.fxMono(11)).foregroundStyle(Color.fxText3)
+                            Text(vm.urlStatus ?? L10n.tr("Downloading…")).font(.fxMono(11)).foregroundStyle(Color.fxText3)
                             Spacer()
-                            Button("Cancel") { vm.cancelURLImport() }
+                            Button(L10n.tr("Cancel")) { vm.cancelURLImport() }
                                 .buttonStyle(FxGhostButtonStyle())
-                                .help("Stops the download — fetched bytes are kept, it resumes if you try again")
+                                .help(L10n.tr("Stops the download — fetched bytes are kept, it resumes if you try again"))
                         }
                     }
                 } else if let status = vm.urlStatus {
@@ -795,7 +813,7 @@ private struct URLImportSheet: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .frame(width: 560, height: 420)
-        .background(Color.fxBg)
+        .fxPageBackground()
         .onAppear { vm.resetURLImport() }
     }
 
@@ -808,7 +826,7 @@ private struct URLImportSheet: View {
                     .foregroundStyle(isChecked ? Color.fxAccent : Color.fxText3)
                 Text(file.path).font(.fxMono(12)).foregroundStyle(Color.fxText).lineLimit(1)
                 Spacer()
-                Text(file.size > 0 ? ByteFormat.string(file.size) : "—")
+                Text(file.size > 0 ? ByteFormat.string(file.size, locale: L10n.locale) : "—")
                     .font(.fxMono(11)).foregroundStyle(Color.fxText3)
             }
             .padding(.vertical, 6).padding(.horizontal, 8)
@@ -817,21 +835,21 @@ private struct URLImportSheet: View {
         }
         .buttonStyle(.plain)
         .disabled(vm.urlBusy || vm.urlDownloading)
-        .help("Click to check compatibility — only the file's header is fetched, not the weights")
+        .help(L10n.tr("Click to check compatibility — only the file's header is fetched, not the weights"))
     }
 
     @ViewBuilder private func verdict(_ check: LoRAViewModel.RemoteCheck) -> some View {
         HStack(spacing: 10) {
             if check.inspection.tier != nil {
-                HStack(spacing: 6) { FxDot(tone: .ok, size: 7); Text("for \(check.inspection.tier?.shortName ?? "Klein")") }
+                HStack(spacing: 6) { FxDot(tone: .ok, size: 7); Text(L10n.tr("for \(check.inspection.tier?.shortName ?? "Klein")")) }
                     .fxPillOk()
                 Text(check.inspection.note).font(.fx(11)).foregroundStyle(Color.fxText3).lineLimit(2)
                 Spacer()
-                Button("Download") { vm.downloadRemote() }
+                Button(L10n.tr("Download")) { vm.downloadRemote() }
                     .buttonStyle(FxPrimaryButtonStyle(height: 30))
                     .disabled(vm.urlDownloading)
             } else {
-                HStack(spacing: 6) { FxDot(tone: .amber, size: 7); Text("not importable") }
+                HStack(spacing: 6) { FxDot(tone: .amber, size: 7); Text(L10n.tr("not importable")) }
                     .font(.fxMono(11)).foregroundStyle(Color.fxAccent)
                     .padding(.vertical, 4).padding(.horizontal, 9)
                     .background(Color.fxAccentSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))

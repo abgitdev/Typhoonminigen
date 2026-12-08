@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import Flux2Core
 
 /// Result of reading a LoRA's safetensors header (no tensor data loaded).
 struct LoRAInspection: Sendable {
@@ -18,13 +19,13 @@ enum LoRAEditError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notALoRA(let f):
-            return "\(f) has no lora_B weight tensors — not a standard LoRA."
+            return L10n.tr("\(f) has no lora_B weight tensors — not a standard LoRA.")
         case .keyLayoutMismatch:
-            return "These adapters use different key layouts (BFL vs diffusers naming) — they can't be aligned layer-for-layer. Merge like-formatted adapters only."
+            return L10n.tr("These adapters use incompatible target layouts. Merge adapters for the same model and projection layout.")
         case .shapeMismatch(let layer):
-            return "Tensor shapes differ at \(layer) — the adapters don't target the same architecture."
+            return L10n.tr("Tensor shapes differ at \(layer) — the adapters don't target the same architecture.")
         case .nothingToMerge:
-            return "No LoRA weight pairs were found to merge."
+            return L10n.tr("No LoRA weight pairs were found to merge.")
         }
     }
 }
@@ -33,127 +34,48 @@ enum LoRAEditError: LocalizedError {
 /// tensor data, classifies the Klein tier, and tries to read a trigger keyword.
 enum SafetensorsInspector {
     static func inspect(at url: URL) -> LoRAInspection {
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            return LoRAInspection(tier: nil, note: "couldn't open file", trigger: nil)
+        guard let handle = try? RegularFileReader.open(url).handle else {
+            return LoRAInspection(tier: nil, note: L10n.tr("couldn't open file"), trigger: nil)
         }
         defer { try? handle.close() }
 
         guard let lenData = try? handle.read(upToCount: 8), lenData.count == 8 else {
-            return LoRAInspection(tier: nil, note: "corrupt header", trigger: nil)
+            return LoRAInspection(tier: nil, note: L10n.tr("corrupt header"), trigger: nil)
         }
-        let headerLen = lenData.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+        let headerLen = lenData.withUnsafeBytes { UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self)) }
         guard headerLen > 0, headerLen < 50_000_000 else {
-            return LoRAInspection(tier: nil, note: "invalid header", trigger: nil)
+            return LoRAInspection(tier: nil, note: L10n.tr("invalid header"), trigger: nil)
         }
         guard let headerData = try? handle.read(upToCount: Int(headerLen)),
               headerData.count == Int(headerLen) else {
-            return LoRAInspection(tier: nil, note: "couldn't parse header", trigger: nil)
+            return LoRAInspection(tier: nil, note: L10n.tr("couldn't parse header"), trigger: nil)
         }
-        return inspect(headerData: headerData)
+        let length = (try? handle.seekToEnd()) ?? 0
+        guard length >= 8 + headerLen else { return LoRAInspection(tier: nil, note: L10n.tr("truncated tensor payload"), trigger: nil) }
+        return inspect(headerData: headerData, dataLength: length - 8 - headerLen)
     }
 
     /// Classify from raw safetensors header JSON bytes — same gate as `inspect(at:)`, but the
     /// header can come from anywhere (the URL importer range-fetches just the header so a
     /// wrong-architecture file is rejected BEFORE the multi-hundred-MB download).
-    static func inspect(headerData: Data) -> LoRAInspection {
+    static func inspect(headerData: Data, dataLength: UInt64? = nil) -> LoRAInspection {
         guard let json = (try? JSONSerialization.jsonObject(with: headerData)) as? [String: Any] else {
-            return LoRAInspection(tier: nil, note: "couldn't parse header", trigger: nil)
+            return LoRAInspection(tier: nil, note: L10n.tr("couldn't parse header"), trigger: nil)
         }
-        var (tier, note) = classify(json)
-        // Cross-check the ecosystem tier tag (ai-toolkit writes ss_base_model_version =
-        // "flux2_klein_4b"/"flux2_klein_9b"). The block scan stays authoritative; a mismatch
-        // is surfaced in the note so a mislabeled file isn't trusted silently.
-        if let metaTier = metadataTier(json), let scanned = tier, metaTier != scanned {
-            note += " — but its metadata claims \(metaTier.shortName)"
-        }
-        return LoRAInspection(tier: tier, note: note, trigger: readTrigger(json))
-    }
-
-    /// Tier recorded in the file's own metadata (ai-toolkit arch names), if any.
-    private static func metadataTier(_ json: [String: Any]) -> ModelTier? {
-        guard let meta = json["__metadata__"] as? [String: Any],
-              let v = (meta["ss_base_model_version"] as? String)?.lowercased() else { return nil }
-        if v.contains("klein_9b") || v.contains("klein-9b") { return .klein9B }
-        if v.contains("klein_4b") || v.contains("klein-4b") { return .klein4B }
-        return nil
-    }
-
-    /// PRIMARY: classify by the MAX block index across double/single stream blocks. Handles BFL
-    /// (`double_blocks`/`single_blocks`) and Diffusers (`transformer_blocks`/`single_transformer_blocks`)
-    /// naming with any prefix (e.g. `diffusion_model.`). Block counts identify the exact architecture
-    /// (4B = 5/20, 9B = 8/24; Dev/FLUX.1 rejected) — the inner dim alone CANNOT, since FLUX.1 and
-    /// Klein 4B can both be 3072. Both audits (Codex + Sonnet) independently recommended this.
-    private static func classify(_ json: [String: Any]) -> (ModelTier?, String) {
-        // Engine-loadability gate FIRST: the engine's LoRALoader parses ONLY diffusers
-        // `.lora_A.weight` / `.lora_B.weight` keys and silently skips everything else —
-        // a kohya/sd-scripts file (lora_down/lora_up, the dominant Civitai naming) would
-        // merge as a NO-OP, so any "compatible" badge for it is a lie. FLUX.1 kohya files
-        // also dodge the block scan (underscore separators) and land on dim 3072 ＝ Klein 4B,
-        // which is exactly the false-accept this gate prevents.
-        let keys = json.keys.filter { $0 != "__metadata__" }
-        if !keys.contains(where: { $0.contains(".lora_A.") || $0.contains(".lora_B.") }) {
-            // LyCORIS variants store a different math (LoKr = Kronecker w1⊗w2, LoHa = Hadamard),
-            // not the A·B low-rank the engine merges — name them so the rejection is understandable.
-            if keys.contains(where: { $0.contains("lokr_") }) {
-                return (nil, "LoKr / LyCORIS adapter — this app loads standard LoRA only")
+        do {
+            let pairs = try LoRAValidation.headerPairs(json, dataLength: dataLength)
+            let tier: ModelTier
+            if LoRAValidation.matchesKlein(pairs, is9B: false) { tier = .klein4B }
+            else if LoRAValidation.matchesKlein(pairs, is9B: true) { tier = .klein9B }
+            else { throw LoRAValidation.Failure("tensor shapes or target layers do not match a supported Klein model") }
+            if let version = (json["__metadata__"] as? [String:String])?["ss_base_model_version"]?.lowercased(),
+               (version.contains("klein_9b") || version.contains("klein-9b")) && tier != .klein9B
+                || (version.contains("klein_4b") || version.contains("klein-4b")) && tier != .klein4B {
+                throw LoRAValidation.Failure("metadata target conflicts with tensor shapes")
             }
-            if keys.contains(where: { $0.contains("hada_") }) {
-                return (nil, "LoHa / LyCORIS adapter — this app loads standard LoRA only")
-            }
-            if keys.contains(where: { $0.contains("lora_down") || $0.contains("lora_up") }) {
-                return (nil, "kohya-format LoRA — the engine needs diffusers lora_A/lora_B naming")
-            }
-            return (nil, "no lora_A/lora_B tensors — not a diffusers-format LoRA")
-        }
-        var maxDouble = -1, maxSingle = -1
-        for key in json.keys where key != "__metadata__" {
-            // single first (its name contains "transformer_blocks" too — avoid miscount)
-            if let n = blockIndex(key, "single_blocks.") ?? blockIndex(key, "single_transformer_blocks.") {
-                maxSingle = max(maxSingle, n)
-            } else if let n = blockIndex(key, "double_blocks.") ?? blockIndex(key, "transformer_blocks.") {
-                maxDouble = max(maxDouble, n)
-            }
-        }
-        switch (maxDouble, maxSingle) {
-        case (4, 19): return (.klein4B, "Klein 4B (5 double / 20 single)")
-        case (7, 23): return (.klein9B, "Klein 9B (8 double / 24 single)")
-        case (7, 47): return (nil, "FLUX.2 Dev — not supported")
-        default:
-            // No EXACT block match. A LoRA that only trains a SUBSET of blocks (attention-only,
-            // first-N layers — common on Civitai/HF) never reaches the last block, so its max is
-            // below (7,23)/(4,19) and the old code wrongly rejected it as "incompatible". The inner
-            // dim is architecture-defining and reliable even for partial LoRAs: dim 4096 is
-            // UNAMBIGUOUS (FLUX.1 never uses it) → accept 9B outright. dim 3072 is shared with
-            // FLUX.1, so still require the block counts to stay within Klein 4B's range
-            // (≤4 double / ≤19 single); a higher count means FLUX.1's larger transformer.
-            let (dimTier, dimNote) = classifyByDim(json)
-            if dimTier == .klein9B { return (.klein9B, dimNote) }
-            if dimTier == .klein4B, maxDouble <= 4, maxSingle <= 19 { return (.klein4B, dimNote) }
-            if maxDouble < 0, maxSingle < 0 { return (dimTier, dimNote) }   // unusual naming: trust the dim verdict
-            return (nil, "incompatible (blocks \(maxDouble)/\(maxSingle)) — likely FLUX.1 / another model")
-        }
-    }
-
-    private static func blockIndex(_ key: String, _ marker: String) -> Int? {
-        guard let r = key.range(of: marker) else { return nil }
-        return Int(key[r.upperBound...].prefix(while: { $0.isNumber }))
-    }
-
-    /// Fallback: dominant inner dim of lora_A tensors (4B=3072, 9B=4096, Dev=6144).
-    private static func classifyByDim(_ json: [String: Any]) -> (ModelTier?, String) {
-        var dims: [Int: Int] = [:]
-        for (key, value) in json {
-            guard key != "__metadata__",
-                  key.contains("lora_A") || key.contains("lora_down"),
-                  let obj = value as? [String: Any],
-                  let shape = obj["shape"] as? [NSNumber], !shape.isEmpty else { continue }
-            dims[shape.map { $0.intValue }.max() ?? 0, default: 0] += 1
-        }
-        switch dims.max(by: { $0.value < $1.value })?.key ?? 0 {
-        case 4096: return (.klein9B, "Klein 9B (dim 4096)")
-        case 3072: return (.klein4B, "Klein 4B (dim 3072)")
-        case 6144, 15360: return (nil, "FLUX.2 Dev — not supported")
-        default: return (nil, "doesn't look like a FLUX.2 Klein LoRA")
+            return LoRAInspection(tier: tier, note: L10n.tr("\(tier.shortName): \(pairs.count) validated LoRA pairs"), trigger: readTrigger(json))
+        } catch {
+            return LoRAInspection(tier: nil, note: error.localizedDescription, trigger: readTrigger(json))
         }
     }
 
@@ -198,7 +120,7 @@ enum SafetensorsInspector {
         guard let lenData = try input.read(upToCount: 8), lenData.count == 8 else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        let headerLen = lenData.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+        let headerLen = lenData.withUnsafeBytes { UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self)) }
         guard headerLen > 0, headerLen < 50_000_000,
               let headerData = try input.read(upToCount: Int(headerLen)), headerData.count == Int(headerLen),
               var json = (try? JSONSerialization.jsonObject(with: headerData)) as? [String: Any] else {
@@ -206,7 +128,7 @@ enum SafetensorsInspector {
         }
         // Coerce PER KEY, not the whole dict: `as? [String: String]` returns nil the moment a
         // single value is non-string (tools do write numbers/bools/objects into __metadata__
-        // despite the spec saying strings-only), which silently dropped EVERY existing key —
+        // despite the spec saying strings-only), which would silently drop EVERY existing key —
         // including the engine-consumed lora_alpha/lora_rank — from the published copy.
         // Keeping whatever IS a string preserves them; non-string oddballs are the only loss.
         var meta = ((json["__metadata__"] as? [String: Any]) ?? [:]).compactMapValues { $0 as? String }
@@ -237,18 +159,33 @@ enum SafetensorsInspector {
     // at strength 1.0 in this app and in any other alpha-honoring loader (ComfyUI etc.).
 
     /// alpha/rank multiplier stored in a file's metadata (1.0 when absent — engine default).
-    private static func alphaOverRank(_ meta: [String: String]) -> Float {
-        guard let a = meta["lora_alpha"].flatMap(Float.init),
-              let r = meta["lora_rank"].flatMap(Float.init), r > 0 else { return 1.0 }
-        return a / r
+    private static func alphaOverRank(_ meta: [String: String]) throws -> Float {
+        try LoRAValidation.metadataScale(meta)
+    }
+    static func validStrength(_ scale: Float) -> Bool { LoRAValidation.validStrength(scale) }
+    private static func requireCompatible(_ url: URL) throws -> ModelTier {
+        let inspection = inspect(at: url)
+        guard let tier = inspection.tier else { throw LoRAValidation.Failure(inspection.note) }
+        return tier
+    }
+    private static func requireFinite(_ arrays: [String: MLXArray]) throws {
+        for (name, value) in arrays {
+            guard all(isFinite(value, stream: .cpu), stream: .cpu).item(Bool.self) else {
+                throw LoRAValidation.Failure("non-finite tensor values at \(name)")
+            }
+        }
     }
 
     /// Write a copy of `src` whose effect at strength 1.0 equals `src` at `scale` — the
     /// sweet-spot strength becomes the new neutral. Metadata is carried over, plus a bake tag.
     /// `async` so the (fast, but file-IO) tensor pass runs off the MainActor.
     static func bakeStrength(_ scale: Float, from src: URL, to dest: URL) async throws {
+        guard validStrength(scale) else { throw LoRAValidation.Failure("strength must be finite and between 0 and 1.5") }
+        _ = try requireCompatible(src)
         let (arrays, meta) = try loadArraysAndMetadata(url: src, stream: .cpu)
-        let factor = scale * alphaOverRank(meta)
+        let factor = try scale * alphaOverRank(meta)
+        guard factor.isFinite else { throw LoRAValidation.Failure("effective strength overflow") }
+        try requireFinite(arrays)
         var out: [String: MLXArray] = [:]
         var ranks: [Int: Int] = [:]           // rank histogram from lora_A shapes
         var scaledB = 0
@@ -282,10 +219,9 @@ enum SafetensorsInspector {
         let tmp = dest.deletingLastPathComponent()
             .appendingPathComponent(".tmp-\(UUID().uuidString)-\(dest.lastPathComponent)")
         do {
+            try requireFinite(arrays)
             try save(arrays: arrays, metadata: metadata, url: tmp, stream: .cpu)
-            if FileManager.default.fileExists(atPath: dest.path) {
-                try FileManager.default.removeItem(at: dest)
-            }
+            // moveItem fails if another operation claimed the name; never replace its adapter.
             try FileManager.default.moveItem(at: tmp, to: dest)
         } catch {
             try? FileManager.default.removeItem(at: tmp)
@@ -300,6 +236,12 @@ enum SafetensorsInspector {
     /// (tier tag, trigger). Returns the dominant output rank for the provenance note.
     static func mergeAdapters(_ sources: [(url: URL, scale: Float)], to dest: URL,
                               extraMetadata: [String: String]) async throws -> Int {
+        guard sources.count >= 2 else { throw LoRAEditError.nothingToMerge }
+        guard sources.allSatisfy({ validStrength($0.scale) }) else {
+            throw LoRAValidation.Failure("every strength must be finite and between 0 and 1.5")
+        }
+        let tiers = try sources.map { try requireCompatible($0.url) }
+        guard Set(tiers).count == 1 else { throw LoRAEditError.keyLayoutMismatch }
         struct Loaded {
             let name: String
             let factor: Float                          // user strength × its own alpha/rank
@@ -310,17 +252,20 @@ enum SafetensorsInspector {
         var emitBase: [String: String] = [:]           // canon path → original base path to emit
         for s in sources {
             let (arrays, meta) = try loadArraysAndMetadata(url: s.url, stream: .cpu)
-            var l = Loaded(name: s.url.lastPathComponent, factor: s.scale * alphaOverRank(meta))
+            let factor = try s.scale * alphaOverRank(meta)
+            guard factor.isFinite else { throw LoRAValidation.Failure("effective strength overflow") }
+            try requireFinite(arrays)
+            var l = Loaded(name: s.url.lastPathComponent, factor: factor)
             for (key, arr) in arrays {
                 let isA = key.hasSuffix(".lora_A.weight")
                 let isB = key.hasSuffix(".lora_B.weight")
                 guard isA || isB else { continue }     // engine skips non-pair keys; so do we
                 let base = String(key.dropLast(".lora_A.weight".count))   // same length for _B
-                let canon = canonicalLayerPath(base)
+                let canon = try LoRAValidation.canonicalPath(base)
                 if l.pairs[canon] == nil { l.pairs[canon] = (nil, nil) }
                 if isA { l.pairs[canon]?.a = arr } else { l.pairs[canon]?.b = arr }
                 if emitBase[canon] == nil { emitBase[canon] = base }
-                if canon.contains("double_blocks.") || canon.contains("single_blocks.") { l.isBFL = true }
+                if canon.hasSuffix("QKV") { l.isBFL = true }
             }
             guard !l.pairs.isEmpty else { throw LoRAEditError.notALoRA(l.name) }
             loaded.append(l)
@@ -360,16 +305,6 @@ enum SafetensorsInspector {
         meta["lora_rank"] = String(rank)
         try saveViaTemp(arrays: out, metadata: meta, dest: dest)
         return rank
-    }
-
-    /// Strip the prefixes the engine's LoRALoader strips, so files that name the same layer
-    /// "transformer.X", "base_model.model.X" or plain "X" align during a merge.
-    private static func canonicalLayerPath(_ base: String) -> String {
-        var p = base
-        for prefix in ["base_model.model.", "transformer.", "diffusion_model."] where p.hasPrefix(prefix) {
-            p = String(p.dropFirst(prefix.count))
-        }
-        return p
     }
 
     /// The ecosystem metadata a published adapter should carry.

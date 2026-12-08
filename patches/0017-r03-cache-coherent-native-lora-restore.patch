@@ -1,0 +1,17 @@
+diff --git a/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift b/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
+--- a/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
++++ b/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
+@@ -1649,9 +1649,11 @@
+             // The LoRA layers are already created by applyLoRA, we just need to update their weights
+             if let loraLinear = findLoRALayer(in: transformer, forKey: key) {
+                 if isLoraA {
+-                    loraLinear.loraA = transposedArray
++                    try loraLinear.update(parameters: .unflattened(["loraA": transposedArray]),
++                                          verify: [.shapeMismatch, .noUnusedKeys])
+                 } else {
+-                    loraLinear.loraB = transposedArray
++                    try loraLinear.update(parameters: .unflattened(["loraB": transposedArray]),
++                                          verify: [.shapeMismatch, .noUnusedKeys])
+                 }
+             }
+         }

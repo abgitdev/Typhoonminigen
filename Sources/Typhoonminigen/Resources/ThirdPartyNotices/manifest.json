@@ -1,0 +1,527 @@
+{
+  "schema_version": 1,
+  "platform": "macOS",
+  "scope": "Linked application software plus separately identified optional model notices. No model weights are bundled.",
+  "components": [
+    {
+      "id": "typhoonminigen",
+      "name": "Typhoonminigen",
+      "license": "MIT",
+      "objects": [],
+      "notices": [
+        {
+          "file": "licenses/typhoonminigen-LICENSE.txt",
+          "sha256": "51bc90ee8ee060c9d58a43aee7415320103137b737033b7b23962b41af59faac",
+          "source_checkout": "app",
+          "source_path": "LICENSE",
+          "extraction": "file"
+        }
+      ],
+      "source_url": "https://github.com/abgitdev/Typhoonminigen",
+      "version": null,
+      "revision": null
+    },
+    {
+      "id": "flux-2-swift-mlx",
+      "name": "FLUX.2 Swift MLX engine (patched)",
+      "license": "MIT",
+      "objects": [
+        "Flux2Core.o",
+        "FluxTextEncoders.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/flux-2-swift-mlx-LICENSE.txt",
+          "sha256": "82d2c537c449843bc00af7467d8fb1628151fa263c246aa5d769deb946b52773",
+          "source_checkout": "engine",
+          "source_path": "LICENSE",
+          "extraction": "file"
+        }
+      ],
+      "source_url": "https://github.com/VincentGourbin/flux-2-swift-mlx",
+      "version": "2.4.0 + local patches",
+      "revision": "a9c69c9c6421ec6c61a096e6aca8442251976bdb"
+    },
+    {
+      "id": "mlx-swift",
+      "name": "MLX Swift",
+      "license": "MIT",
+      "objects": [
+        "MLX.o",
+        "MLXNN.o",
+        "MLXRandom.o",
+        "MLXFast.o",
+        "MLXOptimizers.o",
+        "Cmlx.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/mlx-swift-LICENSE.txt",
+          "sha256": "44326a4ea062241ae6fc26ee2ec90bdc81af7eb7b9d3966181b733fa69d42057",
+          "source_checkout": "mlx-swift",
+          "source_path": "LICENSE",
+          "extraction": "file"
+        }
+      ],
+      "package_identity": "mlx-swift",
+      "source_url": "https://github.com/ml-explore/mlx-swift",
+      "version": "0.30.6",
+      "revision": "6ba4827fb82c97d012eec9ab4b2de21f85c3b33d"
+    },
+    {
+      "id": "swift-transformers",
+      "name": "Swift Transformers",
+      "license": "Apache-2.0",
+      "objects": [
+        "Tokenizers.o",
+        "Generation.o",
+        "Models.o",
+        "Hub.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/swift-transformers-LICENSE.txt",
+          "sha256": "648b81e6c6f9975c3b6cf6d630229b6c8d6f1ddaef55f5770f576adda19f3495",
+          "source_checkout": "swift-transformers",
+          "source_path": "LICENSE",
+          "extraction": "file"
+        }
+      ],
+      "package_identity": "swift-transformers",
+      "source_url": "https://github.com/huggingface/swift-transformers",
+      "version": "1.3.3",
+      "revision": "2fa33e1f5e7131a7fc64c28e6d161dcec0d24820"
+    },
+    {
+      "id": "swift-jinja",
+      "name": "Swift Jinja",
+      "license": "Apache-2.0",
+      "objects": [
+        "Jinja.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/swift-jinja-LICENSE.txt",
+          "sha256": "648b81e6c6f9975c3b6cf6d630229b6c8d6f1ddaef55f5770f576adda19f3495",
+          "source_checkout": "swift-jinja",
+          "source_path": "LICENSE",
+          "extraction": "file"
+        }
+      ],
+      "package_identity": "swift-jinja",
+      "source_url": "https://github.com/huggingface/swift-jinja.git",
+      "version": "2.3.6",
+      "revision": "0b67ecb79139f6addef8699eff3622808aa6c7dc"
+    },
+    {
+      "id": "swift-huggingface",
+      "name": "Swift Hugging Face",
+      "license": "Apache-2.0",
+      "objects": [
+        "HuggingFace.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/swift-huggingface-LICENSE.txt",
+          "sha256": "4d6ad72952a8329063a71de28329b493de96cf57459e2ac217110d1a6a5f84ae",
+          "source_checkout": "swift-huggingface",
+          "source_path": "LICENSE",
+          "extraction": "file"
+        }
+      ],
+      "package_identity": "swift-huggingface",
+      "source_url": "https://github.com/huggingface/swift-huggingface.git",
+      "version": "0.9.0",
+      "revision": "b721959445b617d0bf03910b2b4aced345fd93bf"
+    },
+    {
+      "id": "swift-atomics",
+      "name": "Swift Atomics",
+      "license": "Apache-2.0 WITH Swift-exception",
+      "objects": [
+        "Atomics.o",
+        "_AtomicsShims.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/swift-atomics-LICENSE.txt",
+          "sha256": "770af8291f708538d8ff885a0bbc4e045cd700531741c4f99528d435c14d7f55",
+          "source_checkout": "swift-atomics",
+          "source_path": "LICENSE.txt",
+          "extraction": "file"
+        }
+      ],
+      "package_identity": "swift-atomics",
+      "source_url": "https://github.com/apple/swift-atomics.git",
+      "version": "1.3.1",
+      "revision": "0442cb5a3f98ab802acb777929fdb446bda11a34"
+    },
+    {
+      "id": "swift-collections",
+      "name": "Swift Collections",
+      "license": "Apache-2.0 WITH Swift-exception",
+      "objects": [
+        "OrderedCollections.o",
+        "InternalCollectionsUtilities.o",
+        "DequeModule.o",
+        "ContainersPreview.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/swift-collections-LICENSE.txt",
+          "sha256": "770af8291f708538d8ff885a0bbc4e045cd700531741c4f99528d435c14d7f55",
+          "source_checkout": "swift-collections",
+          "source_path": "LICENSE.txt",
+          "extraction": "file"
+        }
+      ],
+      "package_identity": "swift-collections",
+      "source_url": "https://github.com/apple/swift-collections.git",
+      "version": "1.6.0",
+      "revision": "a0cb0954ecb21e4e31b0070e6ed5674e8556685a"
+    },
+    {
+      "id": "swift-crypto",
+      "name": "Swift Crypto",
+      "license": "Apache-2.0",
+      "objects": [
+        "Crypto.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/swift-crypto-LICENSE.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "source_checkout": "swift-crypto",
+          "source_path": "LICENSE.txt",
+          "extraction": "file"
+        },
+        {
+          "file": "licenses/swift-crypto-NOTICE.txt",
+          "sha256": "b3ddc2ae068e76b3beb71be03c0400f90090f9469aa491bf7b1ac42320af37b8",
+          "source_checkout": "swift-crypto",
+          "source_path": "NOTICE.txt",
+          "extraction": "file"
+        }
+      ],
+      "package_identity": "swift-crypto",
+      "source_url": "https://github.com/apple/swift-crypto.git",
+      "version": "4.5.1",
+      "revision": "47d3869a7291f085c1fb9fb1e6d3b97a793f45c6"
+    },
+    {
+      "id": "swift-nio",
+      "name": "Swift NIO",
+      "license": "Apache-2.0",
+      "objects": [
+        "NIOCore.o",
+        "CNIOAtomics.o",
+        "NIOConcurrencyHelpers.o",
+        "_NIOBase64.o",
+        "CNIOOpenBSD.o",
+        "CNIOFreeBSD.o",
+        "CNIODarwin.o",
+        "CNIOLinux.o",
+        "CNIOWindows.o",
+        "CNIOWASI.o",
+        "_NIODataStructures.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/swift-nio-LICENSE.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "source_checkout": "swift-nio",
+          "source_path": "LICENSE.txt",
+          "extraction": "file"
+        },
+        {
+          "file": "licenses/swift-nio-NOTICE.txt",
+          "sha256": "d25ed2452b3476c342082d11e4e8bf5459174d2836124f842b499850bcebc50e",
+          "source_checkout": "swift-nio",
+          "source_path": "NOTICE.txt",
+          "extraction": "file"
+        }
+      ],
+      "package_identity": "swift-nio",
+      "source_url": "https://github.com/apple/swift-nio.git",
+      "version": "2.101.2",
+      "revision": "cd3e1152083706d77b223fb29110e590efcc70c0"
+    },
+    {
+      "id": "swift-numerics",
+      "name": "Swift Numerics",
+      "license": "Apache-2.0 WITH Swift-exception",
+      "objects": [
+        "Numerics.o",
+        "_NumericsShims.o",
+        "RealModule.o",
+        "ComplexModule.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/swift-numerics-LICENSE.txt",
+          "sha256": "770af8291f708538d8ff885a0bbc4e045cd700531741c4f99528d435c14d7f55",
+          "source_checkout": "swift-numerics",
+          "source_path": "LICENSE.txt",
+          "extraction": "file"
+        }
+      ],
+      "package_identity": "swift-numerics",
+      "source_url": "https://github.com/apple/swift-numerics",
+      "version": "1.1.1",
+      "revision": "0c0290ff6b24942dadb83a929ffaaa1481df04a2"
+    },
+    {
+      "id": "eventsource",
+      "name": "EventSource",
+      "license": "MIT",
+      "objects": [
+        "EventSource.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/eventsource-LICENSE.txt",
+          "sha256": "2f9b695627d569a3ce452b2c03fdd34310df78c8ea94edfafd9ce38381e5b502",
+          "source_checkout": "EventSource",
+          "source_path": "LICENSE.md",
+          "extraction": "file"
+        }
+      ],
+      "package_identity": "eventsource",
+      "source_url": "https://github.com/mattt/EventSource.git",
+      "version": "1.4.1",
+      "revision": "a3a85a85214caf642abaa96ae664e4c772a59f6e"
+    },
+    {
+      "id": "yyjson",
+      "name": "yyjson",
+      "license": "MIT",
+      "objects": [
+        "yyjson.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/yyjson-LICENSE.txt",
+          "sha256": "45e384d3d52c73cba3a64d6e6c25d47cd738cd8a55c30629e3201046eda62947",
+          "source_checkout": "yyjson",
+          "source_path": "LICENSE",
+          "extraction": "file"
+        }
+      ],
+      "package_identity": "yyjson",
+      "source_url": "https://github.com/ibireme/yyjson.git",
+      "version": "0.12.0",
+      "revision": "8b4a38dc994a110abaec8a400615567bd996105f"
+    },
+    {
+      "id": "mlx",
+      "name": "MLX C++",
+      "license": "MIT",
+      "objects": [
+        "Cmlx.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/mlx-LICENSE.txt",
+          "sha256": "ccfab7ccb2ea306f71531c8ca77bb55507606cd90768b1e32b8b52ab5b48cf01",
+          "source_checkout": "mlx-swift",
+          "source_path": "Source/Cmlx/mlx/LICENSE",
+          "extraction": "file"
+        }
+      ],
+      "source_url": "https://github.com/ml-explore/mlx",
+      "version": "vendored by mlx-swift 0.30.6",
+      "revision": "185b06d9efc1c869540eccfb5baff853fff3659d"
+    },
+    {
+      "id": "mlx-c",
+      "name": "MLX C API",
+      "license": "MIT",
+      "objects": [
+        "Cmlx.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/mlx-c-LICENSE.txt",
+          "sha256": "44326a4ea062241ae6fc26ee2ec90bdc81af7eb7b9d3966181b733fa69d42057",
+          "source_checkout": "mlx-swift",
+          "source_path": "Source/Cmlx/mlx-c/LICENSE",
+          "extraction": "file"
+        }
+      ],
+      "source_url": "https://github.com/ml-explore/mlx-c",
+      "version": "vendored by mlx-swift 0.30.6",
+      "revision": "a1290d221f92bd020af805b7d14207eee4ec973b"
+    },
+    {
+      "id": "metal-cpp",
+      "name": "Metal C++",
+      "license": "Apache-2.0",
+      "objects": [
+        "Cmlx.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/metal-cpp-LICENSE.txt",
+          "sha256": "f4e92c7fe2aa066e294c0da9d08683dc9fb741ee6e6debbfad99a0c96e07c1f2",
+          "source_checkout": "mlx-swift",
+          "source_path": "Source/Cmlx/metal-cpp/LICENSE.txt",
+          "extraction": "file"
+        }
+      ],
+      "source_url": "https://developer.apple.com/metal/cpp/",
+      "version": "vendored by mlx-swift 0.30.6",
+      "revision": "6ba4827fb82c97d012eec9ab4b2de21f85c3b33d"
+    },
+    {
+      "id": "nlohmann-json",
+      "name": "JSON for Modern C++",
+      "license": "MIT",
+      "objects": [
+        "Cmlx.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/nlohmann-json-LICENSE.txt",
+          "sha256": "86b998c792894ccb911a1cb7994f7a9652894e7a094c0b5e45be2f553f45cf14",
+          "source_checkout": "mlx-swift",
+          "source_path": "Source/Cmlx/json/LICENSE.MIT",
+          "extraction": "file"
+        }
+      ],
+      "source_url": "https://github.com/nlohmann/json",
+      "version": "vendored by mlx-swift 0.30.6",
+      "revision": "6ba4827fb82c97d012eec9ab4b2de21f85c3b33d"
+    },
+    {
+      "id": "fmt",
+      "name": "fmt",
+      "license": "MIT with optional binary exception",
+      "objects": [
+        "Cmlx.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/fmt-LICENSE.txt",
+          "sha256": "07580f2a3b35709ce703d523f447b242f6dfec7582a8c0df102c7fa2849375f8",
+          "source_checkout": "mlx-swift",
+          "source_path": "Source/Cmlx/fmt/LICENSE",
+          "extraction": "file"
+        }
+      ],
+      "source_url": "https://github.com/fmtlib/fmt",
+      "version": "vendored by mlx-swift 0.30.6",
+      "revision": "6ba4827fb82c97d012eec9ab4b2de21f85c3b33d"
+    },
+    {
+      "id": "pocketfft",
+      "name": "pocketfft (included by MLX)",
+      "license": "BSD-3-Clause",
+      "objects": [
+        "Cmlx.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/pocketfft-LICENSE.txt",
+          "sha256": "46810eb31419fe6f675d585633b08b871175ef50bfe6d54e808bc7d98277d565",
+          "source_checkout": "mlx-swift",
+          "source_path": "Source/Cmlx/mlx/mlx/3rdparty/pocketfft.h",
+          "extraction": "block-comment"
+        }
+      ],
+      "source_url": "https://github.com/mreineck/pocketfft",
+      "version": "vendored by mlx-swift 0.30.6",
+      "revision": "6ba4827fb82c97d012eec9ab4b2de21f85c3b33d"
+    },
+    {
+      "id": "threadpool",
+      "name": "ThreadPool (modified by MLX)",
+      "license": "Zlib",
+      "objects": [
+        "Cmlx.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/threadpool-LICENSE.txt",
+          "sha256": "68f6145aff3816db1de4f301bde1fd1e02620c15522eccf732c53feb6938afa5",
+          "source_checkout": "mlx-swift",
+          "source_path": "Source/Cmlx/mlx/mlx/threadpool.h",
+          "extraction": "before-pragma"
+        }
+      ],
+      "source_url": "https://github.com/progschj/ThreadPool",
+      "version": "vendored by mlx-swift 0.30.6",
+      "revision": "6ba4827fb82c97d012eec9ab4b2de21f85c3b33d"
+    },
+    {
+      "id": "small-vector",
+      "name": "MLX small_vector (derived from V8)",
+      "license": "BSD-3-Clause",
+      "objects": [
+        "Cmlx.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/small-vector-LICENSE.txt",
+          "sha256": "4a89c1257a9c716a1a0e94e2a38cbdddb318d9efe8cc8bd97b7bd405fc3c711b",
+          "source_checkout": "mlx-swift",
+          "source_path": "Source/Cmlx/mlx/mlx/small_vector.h",
+          "extraction": "before-pragma"
+        }
+      ],
+      "source_url": "https://github.com/ml-explore/mlx",
+      "version": "vendored by mlx-swift 0.30.6",
+      "revision": "6ba4827fb82c97d012eec9ab4b2de21f85c3b33d"
+    },
+    {
+      "id": "ushet",
+      "name": "uSHET cpp_magic.h (included by SwiftNIO)",
+      "license": "MIT",
+      "source_url": "https://github.com/18sg/uSHET",
+      "revision": "c09e0acafd86720efe42dc15c63e0cc228244c32",
+      "objects": [
+        "CNIOAtomics.o"
+      ],
+      "notices": [
+        {
+          "file": "licenses/ushet-LICENSE.txt",
+          "sha256": "62a279b6a64b37680b691436c3ac1c0f6e8eeb81d8ad0a05c1dfc68f2c9ca28a",
+          "source_url": "https://raw.githubusercontent.com/18sg/uSHET/c09e0acafd86720efe42dc15c63e0cc228244c32/LICENSE",
+          "extraction": "file"
+        }
+      ]
+    }
+  ],
+  "not_linked_resolved_packages": [
+    "swift-argument-parser",
+    "swift-asn1",
+    "swift-system",
+    "yams"
+  ],
+  "index_sha256": "3311f83a52c040ea54aae3f2b6c3777944ebff3e60e51fa56002f4487c54e0b6",
+  "optional_models": [
+    {
+      "id": "sam21-tiny",
+      "name": "SAM 2.1 Tiny (Apple Core ML Float16 conversion)",
+      "license": "Apache-2.0",
+      "source_url": "https://huggingface.co/apple/coreml-sam2.1-tiny",
+      "revision": "39ae0a8a83e5e6cd196e804bf7cccc5f8171f306",
+      "distribution": "Optional download or import; model weights are not bundled",
+      "notices": [
+        {
+          "file": "models/sam21-tiny-README.md",
+          "sha256": "4c08ea911cf81e7f14f0017d18530b7b2c3360604618754849ee985473575c17",
+          "source_url": "https://huggingface.co/apple/coreml-sam2.1-tiny/resolve/39ae0a8a83e5e6cd196e804bf7cccc5f8171f306/README.md"
+        },
+        {
+          "file": "models/sam2-LICENSE.txt",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+          "source_url": "https://raw.githubusercontent.com/facebookresearch/sam2/2b90b9f5ceec907a1c18123530e92e794ad901a4/LICENSE"
+        },
+        {
+          "file": "models/sam21-tiny-NOTICE.txt",
+          "sha256": "1ccffbad05fa59ec06ab780ff85d633b9c6fefd5cf71179d778675b5ca8bd77e"
+        }
+      ]
+    }
+  ]
+}

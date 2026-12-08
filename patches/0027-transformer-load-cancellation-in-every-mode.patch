@@ -1,0 +1,23 @@
+diff --git a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+index 9d700b5..8026c1d 100644
+--- a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
++++ b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+@@ -1079,14 +1079,17 @@ public class Flux2Pipeline: @unchecked Sendable {
+         // Load transformer
+         profiler.start("4. Load Transformer")
+         try checkRegion()
++        // checkRegion checks cancellation in every mode, so Stop and Quit are also honoured
++        // between the stages of the transformer load (read, apply, quantise, LoRA merge).
+         try await loadTransformer(regionalLazyLocal: regionConfiguration != nil && model == .klein9B,
+-                                  executionCheckpoint: regionConfiguration == nil ? nil : checkRegion)
++                                  executionCheckpoint: checkRegion)
+         try checkRegion()
+         profiler.end("4. Load Transformer")
+ 
+         // Load VAE
+         profiler.start("5. Load VAE")
+         try await loadVAE()
++        try checkRegion()
+         profiler.end("5. Load VAE")
+ 
+         // Generate initial latents in PATCHIFIED format [B, 128, H/16, W/16]

@@ -31,7 +31,7 @@ final class LoRAViewModel {
     private var urlTask: Task<Void, Never>?
     /// Generation counter for the URL-import sheet. Cancellation is COOPERATIVE: a cancelled
     /// listing/preflight suspended in a URLSession await unwinds AFTER its replacement started,
-    /// and its late writes (defer'd urlBusy=false, error text, a stale urlCheck) used to land
+    /// and its late writes (defer'd urlBusy=false, error text, a stale urlCheck) would land
     /// on top of the replacement's live state. Every started task captures the counter and
     /// checks `run == urlRun` before each state write; only the newest owner may write.
     private var urlRun = 0
@@ -66,7 +66,7 @@ final class LoRAViewModel {
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
-        panel.message = "Choose a .safetensors LoRA file"
+        panel.message = L10n.tr("Choose a .safetensors LoRA file")
         guard panel.runModal() == .OK, let url = panel.url else { return }
         importLoRA(from: url)
     }
@@ -74,18 +74,20 @@ final class LoRAViewModel {
     /// Import from a concrete URL — used by both the file picker and drag-and-drop.
     func importLoRA(from url: URL) {
         guard url.pathExtension.lowercased() == "safetensors" else {
-            lastAction = .error("A .safetensors file is required")
+            lastAction = .error(localized: "A .safetensors file is required")
             return
         }
         Task { @MainActor in
             do {
+                let operation = try AppOperationGate.shared.beginOperation()
+                defer { operation.finish() }
                 let item = try await store.importLoRA(from: url, provenance: "Imported manually")
                 lastAction = item.isCompatible
-                    ? .ok("Imported: \(item.fileName) — \(item.note)")
-                    : .error("Imported, but \(item.note)")
-                AppLog.info("LoRA imported: \(item.fileName) (\(item.note))")
+                    ? .ok(localized: "Imported: \(item.fileName) — \(item.note)")
+                    : .error(localized: "Imported, but \(item.note)")
+                AppLog.info("LoRA imported")
             } catch {
-                lastAction = .error("Import error: \(error.localizedDescription)")
+                lastAction = .error(localized: "Import error: \(L10n.error(error))")
             }
             reload()   // refresh via the single cancellable slot so an older discover() snapshot can't land late
         }
@@ -95,11 +97,11 @@ final class LoRAViewModel {
         Task { @MainActor in
             do {
                 try await store.delete(item)
-                lastAction = .ok("Deleted: \(item.fileName)")
-                AppLog.info("LoRA deleted: \(item.fileName)")
+                lastAction = .ok(localized: "Deleted: \(item.fileName)")
+                AppLog.info("LoRA deleted")
             } catch {
-                lastAction = .error("Couldn't delete \(item.fileName): \(error.localizedDescription)")
-                AppLog.error("LoRA delete failed: \(error.localizedDescription)")
+                lastAction = .error(localized: "Couldn't delete \(item.fileName): \(L10n.error(error))")
+                AppLog.error("LoRA delete failed")
             }
             reload()   // refresh via the single cancellable slot so an older discover() snapshot can't land late
         }
@@ -111,11 +113,20 @@ final class LoRAViewModel {
             let ok = await store.setTrigger(trigger, forFileName: item.fileName)
             reload()   // refresh via the single cancellable slot so an older discover() snapshot can't land late
             if ok {
-                lastAction = .ok(cleared ? "Trigger cleared for \(item.fileName)"
-                                         : "Trigger saved for \(item.fileName)")
+                lastAction = .ok(localized: cleared ? L10n.message("Trigger cleared for \(item.fileName)")
+                                         : L10n.message("Trigger saved for \(item.fileName)"))
             } else {
-                lastAction = .error("Couldn't save the trigger for \(item.fileName) — please try again.")
+                lastAction = .error(localized: "Couldn't save the trigger for \(item.fileName) — please try again.")
             }
+        }
+    }
+
+    func resetTriggerToMetadata(for item: LoRAItem) {
+        Task { @MainActor in
+            let ok = await store.resetTriggerToMetadata(forFileName: item.fileName)
+            reload()
+            lastAction = ok ? .ok(localized: "Using the trigger from adapter metadata.")
+                : .error(localized: "Couldn't restore the metadata trigger.")
         }
     }
 
@@ -128,12 +139,12 @@ final class LoRAViewModel {
     func copyTrigger(_ item: LoRAItem) {
         let t = item.trigger.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else {
-            lastAction = .error("\(item.fileName) has no trigger word to copy.")
+            lastAction = .error(localized: "\(item.fileName) has no trigger word to copy.")
             return
         }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(t, forType: .string)
-        lastAction = .ok("Copied trigger: \(t)")
+        lastAction = .ok(localized: "Copied trigger: \(t)")
     }
 
     // MARK: Identity card (description / default strength)
@@ -145,9 +156,9 @@ final class LoRAViewModel {
             let ok = await store.setAbout(text, forFileName: item.fileName)
             reload()   // refresh via the single cancellable slot so an older discover() snapshot can't land late
             lastAction = ok
-                ? .ok(cleared ? "Description cleared for \(item.fileName)"
-                              : "Description saved for \(item.fileName)")
-                : .error("Couldn't save the description for \(item.fileName) — please try again.")
+                ? .ok(localized: cleared ? L10n.message("Description cleared for \(item.fileName)")
+                              : L10n.message("Description saved for \(item.fileName)"))
+                : .error(localized: "Couldn't save the description for \(item.fileName) — please try again.")
         }
     }
 
@@ -159,20 +170,20 @@ final class LoRAViewModel {
             Task { @MainActor in
                 let ok = await store.setDefaultScale(nil, forFileName: item.fileName)
                 reload()
-                lastAction = ok ? .ok("Default strength cleared — \(item.fileName) adds at 1.00 again.")
-                                : .error("Couldn't update \(item.fileName)'s default strength — please try again.")
+                lastAction = ok ? .ok(localized: "Default strength cleared — \(item.fileName) adds at 1.00 again.")
+                                : .error(localized: "Couldn't update \(item.fileName)'s default strength — please try again.")
             }
             return
         }
         guard let v = Float(t), v > 0, v <= 1.5 else {
-            lastAction = .error("Default strength must be a number between 0 and 1.5 (e.g. 0.8).")
+            lastAction = .error(localized: "Default strength must be a number between 0 and 1.5 (e.g. 0.8).")
             return
         }
         Task { @MainActor in
             let ok = await store.setDefaultScale(v, forFileName: item.fileName)
             reload()
-            lastAction = ok ? .ok(String(format: "\u{201C}%@\u{201D} now defaults to strength %.2f.", item.fileName, v))
-                            : .error("Couldn't update \(item.fileName)'s default strength — please try again.")
+            lastAction = ok ? .ok(localized: "“\(item.fileName)” now defaults to strength \(v, specifier: "%.2f").")
+                            : .error(localized: "Couldn't update \(item.fileName)'s default strength — please try again.")
         }
     }
 
@@ -183,14 +194,14 @@ final class LoRAViewModel {
     /// to use the adapter correctly. Only offered for adapters that have a model card.
     func exportPackage(_ item: LoRAItem) {
         guard let card = ModelCardStore.load(forLibraryFile: item.fileName) else {
-            lastAction = .error("\(item.fileName) has no model card — cards are created when a training checkpoint is published.")
+            lastAction = .error(localized: "\(item.fileName) has no model card — cards are created when a training checkpoint is published.")
             return
         }
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
         panel.nameFieldStringValue = String(item.fileName.dropLast(".safetensors".count)) + "-package"
-        panel.message = "A folder is created with the adapter, card.html and its validation images"
-        panel.prompt = "Export"
+        panel.message = L10n.tr("A folder is created with the adapter, card.html and its validation images")
+        panel.prompt = L10n.tr("Export")
         guard panel.runModal() == .OK, let dest = panel.url else { return }
         let adapterURL = item.url
         let adapterName = item.fileName
@@ -199,24 +210,30 @@ final class LoRAViewModel {
         Task { @MainActor in
             do {
                 try await Task.detached(priority: .userInitiated) {
+                    let operation = try AppOperationGate.shared.beginOperation()
+                    defer { operation.finish() }
                     let fm = FileManager.default
-                    try? fm.removeItem(at: dest)   // the save panel already confirmed the replace
+                    // The save panel confirmed Replace; move what is there to the Trash rather
+                    // than erasing a whole folder tree. If that fails, nothing is overwritten.
+                    if fm.fileExists(atPath: dest.path) { try fm.trashItem(at: dest, resultingItemURL: nil) }
                     try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-                    try fm.copyItem(at: adapterURL, to: dest.appendingPathComponent(adapterName))
+                    try fm.copyItem(at: adapterURL, to: StoredPath.child(adapterName, in: dest))
                     for entry in card.validation {
-                        let src = cardDir.appendingPathComponent(entry.fileName)
+                        let src = try StoredPath.child(entry.fileName, in: cardDir)
                         guard fm.fileExists(atPath: src.path) else { continue }
-                        try? fm.copyItem(at: src, to: dest.appendingPathComponent(entry.fileName))
+                        try fm.copyItem(at: src, to: StoredPath.child(entry.fileName, in: dest))
                     }
                     let html = ModelCardStore.html(for: card, recommendedScale: scale)
                     try Data(html.utf8).write(to: dest.appendingPathComponent("card.html"), options: .atomic)
                 }.value
-                lastAction = .ok("Exported “\(dest.lastPathComponent)” — adapter, card.html and \(card.validation.count) validation image\(card.validation.count == 1 ? "" : "s").")
+                lastAction = .ok(localized: (card.validation.count == 1
+                    ? L10n.message("Exported “\(dest.lastPathComponent)” — adapter, card.html and \(card.validation.count) validation image.")
+                    : L10n.message("Exported “\(dest.lastPathComponent)” — adapter, card.html and \(card.validation.count) validation images.")))
                 NSWorkspace.shared.activateFileViewerSelecting([dest])
-                AppLog.info("LoRA package exported: \(dest.lastPathComponent)")
+                AppLog.info("LoRA package exported")
             } catch {
-                lastAction = .error("Export failed: \(error.localizedDescription)")
-                AppLog.error("LoRA package export failed: \(error.localizedDescription)")
+                lastAction = .error(localized: "Export failed: \(L10n.error(error))")
+                AppLog.error("LoRA package export failed")
             }
         }
     }
@@ -226,9 +243,13 @@ final class LoRAViewModel {
     /// Write a rescaled COPY whose strength 1.00 matches this adapter at `strength` —
     /// makes a sweet spot (e.g. 0.8) permanent and portable. The original is never touched.
     func bake(_ item: LoRAItem, strength: Float) {
-        let s = min(max(strength, 0.05), 1.5)
+        guard SafetensorsInspector.validStrength(strength), strength >= 0.05 else {
+            lastAction = .error(localized: "Strength must be a finite number from 0.05 to 1.5.")
+            return
+        }
+        let s = strength
         guard abs(s - 1.0) > 0.004 else {
-            lastAction = .error("1.00 is already neutral — enter the strength that actually looks right (e.g. 0.8).")
+            lastAction = .error(localized: "1.00 is already neutral — enter the strength that actually looks right (e.g. 0.8).")
             return
         }
         guard !editBusy else { return }
@@ -238,18 +259,19 @@ final class LoRAViewModel {
         Task { @MainActor in
             defer { editBusy = false }
             do {
-                let dest = AppPaths.loras.appendingPathComponent(newName)
+                let operation = try AppOperationGate.shared.beginOperation()
+                defer { operation.finish() }
+                let dest = try StoredPath.child(newName, in: AppPaths.loras)
                 try await SafetensorsInspector.bakeStrength(s, from: item.url, to: dest)
                 if !item.trigger.isEmpty { _ = await store.setTrigger(item.trigger, forFileName: newName) }
                 _ = await store.annotate(fileName: newName,
                                          about: item.about.isEmpty ? nil : item.about,
                                          provenance: String(format: "Baked ×%.2f from %@", s, item.fileName))
-                lastAction = .ok(String(format: "Baked: %@ — strength 1.00 now matches %@ at %.2f.",
-                                        newName, item.fileName, s))
-                AppLog.info("LoRA baked: \(newName) (×\(String(format: "%.2f", s)) from \(item.fileName))")
+                lastAction = .ok(localized: "Baked: \(newName) — strength 1.00 now matches \(item.fileName) at \(s, specifier: "%.2f").")
+                AppLog.info("LoRA baked")
             } catch {
-                lastAction = .error("Bake failed: \(error.localizedDescription)")
-                AppLog.error("LoRA bake failed: \(error.localizedDescription)")
+                lastAction = .error(localized: "Bake failed: \(L10n.error(error))")
+                AppLog.error("LoRA bake failed")
             }
             reload()
         }
@@ -259,16 +281,20 @@ final class LoRAViewModel {
     /// checkpoint averaging (1/n each) or flattening a tuned stack. Sources are never touched.
     func merge(_ selections: [(item: LoRAItem, scale: Float)], outputName: String) {
         guard selections.count >= 2 else {
-            lastAction = .error("Select at least two adapters to merge.")
+            lastAction = .error(localized: "Select at least two adapters to merge.")
+            return
+        }
+        guard selections.allSatisfy({ SafetensorsInspector.validStrength($0.scale) }) else {
+            lastAction = .error(localized: "Every merge strength must be a finite number from 0 to 1.5.")
             return
         }
         if let bad = selections.first(where: { !$0.item.isCompatible }) {
-            lastAction = .error("\(bad.item.fileName) can't be merged — \(bad.item.note).")
+            lastAction = .error(localized: "\(bad.item.fileName) can't be merged — \(bad.item.note).")
             return
         }
         let tiers = Set(selections.compactMap { $0.item.tier })
         guard tiers.count == 1, let tier = tiers.first else {
-            lastAction = .error("All merged adapters must target the same Klein tier — 9B (dim 4096) and 4B (dim 3072) weights can't be combined.")
+            lastAction = .error(localized: "All merged adapters must target the same Klein tier — 9B (dim 4096) and 4B (dim 3072) weights can't be combined.")
             return
         }
         // Sanitize: no path separators, and no leading dot (dot-files are invisible to discover).
@@ -276,7 +302,7 @@ final class LoRAViewModel {
             .replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
         while cleaned.hasPrefix(".") { cleaned.removeFirst() }
         guard !cleaned.isEmpty, cleaned != "safetensors" else {
-            lastAction = .error("Give the merged file a name.")
+            lastAction = .error(localized: "Give the merged file a name.")
             return
         }
         guard !editBusy else { return }
@@ -297,15 +323,17 @@ final class LoRAViewModel {
         Task { @MainActor in
             defer { editBusy = false }
             do {
-                let dest = AppPaths.loras.appendingPathComponent(newName)
+                let operation = try AppOperationGate.shared.beginOperation()
+                defer { operation.finish() }
+                let dest = try StoredPath.child(newName, in: AppPaths.loras)
                 let rank = try await SafetensorsInspector.mergeAdapters(sources, to: dest, extraMetadata: extra)
                 if !trigger.isEmpty { _ = await store.setTrigger(trigger, forFileName: newName) }
                 _ = await store.annotate(fileName: newName, provenance: "Merged: \(recipe) (rank \(rank))")
-                lastAction = .ok("Merged \(selections.count) adapters into \(newName) (rank \(rank)).")
-                AppLog.info("LoRA merged: \(newName) ← \(recipe)")
+                lastAction = .ok(localized: "Merged \(selections.count) adapters into \(newName) (rank \(rank)).")
+                AppLog.info("LoRA merged")
             } catch {
-                lastAction = .error("Merge failed: \(error.localizedDescription)")
-                AppLog.error("LoRA merge failed: \(error.localizedDescription)")
+                lastAction = .error(localized: "Merge failed: \(L10n.error(error))")
+                AppLog.error("LoRA merge failed")
             }
             reload()
         }
@@ -355,7 +383,7 @@ final class LoRAViewModel {
     func fetchRemoteList(_ input: String) {
         guard !urlDownloading else { return }
         guard let parsed = Self.parseHFInput(input) else {
-            urlStatus = "Paste an owner/repo id or a huggingface.co link."
+            urlStatus = L10n.tr("Paste an owner/repo id or a huggingface.co link.")
             urlStatusIsError = true
             return
         }
@@ -365,13 +393,13 @@ final class LoRAViewModel {
         urlCheck = nil
         urlStatusIsError = false
         urlBusy = true
-        urlStatus = "Fetching file list…"
+        urlStatus = L10n.tr("Fetching file list…")
         urlTask?.cancel()          // cancel FIRST so the old task can't race the state below
         urlRun += 1
         let run = urlRun
         urlTask = Task { @MainActor in
             // A superseded task must NOT clear the flag — its replacement set urlBusy=true and
-            // owns it now (the old defer used to blank the flag under a live successor).
+            // owns it now.
             defer { if run == urlRun { urlBusy = false } }
             // Superseded before this task even got scheduled (rapid double-submit): bail before
             // the pre-await status writes below can clobber the successor's.
@@ -379,7 +407,7 @@ final class LoRAViewModel {
             do {
                 if let direct = parsed.filePath {
                     guard direct.lowercased().hasSuffix(".safetensors") else {
-                        urlStatus = "That link points to \((direct as NSString).lastPathComponent) — a .safetensors file is required."
+                        urlStatus = L10n.tr("That link points to \((direct as NSString).lastPathComponent) — a .safetensors file is required.")
                         urlStatusIsError = true
                         return
                     }
@@ -389,22 +417,21 @@ final class LoRAViewModel {
                         repoId: parsed.repo, revision: parsed.revision,
                         subfolder: folder.isEmpty ? nil : folder, token: hfToken)) ?? []
                     guard run == urlRun else { return }   // superseded while awaiting — don't write
-                    let size = listed.first(where: { $0.path == direct })?.size ?? 0
-                    urlFiles = [ResumableDownloader.RemoteFile(path: direct, size: size)]
+                    urlFiles = [listed.first(where: { $0.path == direct }) ?? ResumableDownloader.RemoteFile(path: direct, size: 0)]
                 } else {
                     let all = try await ResumableDownloader.listFiles(
                         repoId: parsed.repo, revision: parsed.revision, subfolder: nil, token: hfToken)
                     guard run == urlRun else { return }   // superseded while awaiting — don't write
                     urlFiles = all.filter { $0.path.lowercased().hasSuffix(".safetensors") }
                     guard !urlFiles.isEmpty else {
-                        urlStatus = "No .safetensors files at the top level of \(parsed.repo)."
+                        urlStatus = L10n.tr("No .safetensors files at the top level of \(parsed.repo).")
                         urlStatusIsError = true
                         return
                     }
                 }
                 urlStatus = urlFiles.count == 1
-                    ? "1 file — it's checked for compatibility before anything downloads."
-                    : "\(urlFiles.count) files — click one to check compatibility before downloading."
+                    ? L10n.tr("1 file — it's checked for compatibility before anything downloads.")
+                    : L10n.tr("\(urlFiles.count) files — click one to check compatibility before downloading.")
                 // One candidate: run the pre-flight right away, no extra click (same task —
                 // spawning preflightRemote here would cancel this very task mid-flight).
                 if urlFiles.count == 1 { await runPreflight(urlFiles[0], run: run) }
@@ -426,8 +453,8 @@ final class LoRAViewModel {
         let run = urlRun
         urlBusy = true
         urlTask = Task { @MainActor in
-            // Superseded → the replacement owns urlBusy; clearing it here blanked the busy gate
-            // under a live successor (letting a second request start mid-flight).
+            // Superseded → the replacement owns urlBusy; clearing it here would blank the busy
+            // gate under a live successor (letting a second request start mid-flight).
             defer { if run == urlRun { urlBusy = false } }
             await runPreflight(file, run: run)
         }
@@ -439,7 +466,7 @@ final class LoRAViewModel {
         guard run == urlRun else { return }
         urlCheck = nil
         urlStatusIsError = false
-        urlStatus = "Checking \((file.path as NSString).lastPathComponent)…"
+        urlStatus = L10n.tr("Checking \((file.path as NSString).lastPathComponent)…")
         do {
             let header = try await ResumableDownloader.fetchSafetensorsHeader(
                 repoId: urlRepoID, revision: urlRevision, filePath: file.path, token: hfToken)
@@ -460,9 +487,11 @@ final class LoRAViewModel {
         let path = check.path
         let repo = urlRepoID
         let revision = urlRevision
-        let size = urlFiles.first(where: { $0.path == path })?.size ?? 0
+        let remote = urlFiles.first(where: { $0.path == path })
+        let size = remote?.size ?? 0
+        let expectedSHA256 = remote?.sha256
         // Cancel any in-flight listing/preflight FIRST — an orphaned preflight's late
-        // urlStatus/urlCheck write used to land mid-download and blank the progress line.
+        // urlStatus/urlCheck write would land mid-download and blank the progress line.
         urlTask?.cancel()
         urlRun += 1
         let run = urlRun
@@ -472,20 +501,23 @@ final class LoRAViewModel {
         urlDownloading = true
         urlProgress = 0
         urlStatusIsError = false
-        urlStatus = "Starting download…"
+        urlStatus = L10n.tr("Starting download…")
         urlTask = Task { @MainActor in
             defer { if run == urlRun { urlDownloading = false } }
             // Hidden staging dir inside the LoRA folder (dot-prefixed → invisible to discover);
             // `.part` files persist here, so a cancelled download resumes on the next attempt.
-            // Staged PER repo+revision: the downloader keys artifacts by basename and resumes any
-            // leftover `.part` — with one shared folder, repo A's cancelled half of
-            // "lora.safetensors" would get repo B's tail appended (a silently corrupt adapter).
+            // Staged PER repo+revision (a repo's cancelled half must never get another repo's
+            // tail). Folder and file names are digests of the source, so a kept partial names
+            // no repository or file; re-entering the same URL finds and resumes it.
             let staging = AppPaths.loras.appendingPathComponent(".url-import", isDirectory: true)
-                .appendingPathComponent(Self.stagingKey(repo: repo, revision: revision), isDirectory: true)
+                .appendingPathComponent(ResumableDownloader.privateStagingName(repo: repo, revision: revision), isDirectory: true)
             do {
+                let operation = try AppOperationGate.shared.beginOperation()
+                defer { operation.finish() }
                 let fileURL = try await ResumableDownloader.downloadSingleFile(
                     repoId: repo, revision: revision, filePath: path,
-                    expectedSize: size, destDir: staging, token: hfToken
+                    expectedSize: size, destDir: staging, token: hfToken, retainTransferState: false,
+                    expectedSHA256: expectedSHA256, privateNames: true
                 ) { p, m in
                     Task { @MainActor in
                         // run check + downloading check: a stale tick (or a tick from a download
@@ -496,79 +528,68 @@ final class LoRAViewModel {
                         self.urlStatus = m
                     }
                 }
-                // Never silently replace an existing library adapter: HF repos overwhelmingly name
-                // their file "lora.safetensors"/"pytorch_lora_weights.safetensors", and importLoRA's
-                // replace path permanently wipes the old adapter + its trigger/strength/cards.
-                var importURL = fileURL
-                let unique = uniqueLoRAName(fileURL.lastPathComponent)
-                if unique != fileURL.lastPathComponent {
-                    let renamed = fileURL.deletingLastPathComponent().appendingPathComponent(unique)
-                    try? FileManager.default.removeItem(at: renamed)
-                    try FileManager.default.moveItem(at: fileURL, to: renamed)
-                    importURL = renamed
+                // The library names an adapter after its file: the download carries its real
+                // name only for the import itself.
+                let importURL = try StoredPath.child((path as NSString).lastPathComponent, in: staging)
+                let item: LoRAItem
+                do {
+                    if FileManager.default.fileExists(atPath: importURL.path) { try FileManager.default.removeItem(at: importURL) }
+                    try FileManager.default.moveItem(at: fileURL, to: importURL)
+                    item = try await store.importLoRA(from: importURL, provenance: "Hugging Face: \(repo)")
+                } catch {
+                    // A refused import leaves nothing to resume: remove the complete download.
+                    try? FileManager.default.removeItem(at: fileURL)
+                    try? FileManager.default.removeItem(at: importURL)
+                    await Task.detached(priority: .utility) { Self.sweepURLImportStaging() }.value
+                    throw error
                 }
-                let item = try await store.importLoRA(from: importURL, provenance: "Hugging Face: \(repo)")
                 try? FileManager.default.removeItem(at: importURL)
                 // The staging dir has served its purpose — sweep now-empty per-repo dirs (and
                 // the `.url-import` root when it empties out) so finished imports stop accreting
                 // invisible dot-dirs forever. Abandoned staging with stale `.part`s nobody ever
                 // resumes is aged out by the launch sweep (MaintenanceService.sweepTempResidue).
-                Task.detached(priority: .utility) { Self.sweepEmptyURLImportStaging() }
+                await Task.detached(priority: .utility) { Self.sweepURLImportStaging() }.value
                 // lastAction/log always report the import (it DID land in the library);
                 // sheet-local status is identity-guarded like every other urlTask write.
                 lastAction = item.isCompatible
-                    ? .ok("Imported from \(repo): \(item.fileName) — \(item.note)")
-                    : .error("Imported, but \(item.note)")
-                AppLog.info("LoRA imported from HF: \(item.fileName) (\(repo))")
+                    ? .ok(localized: "Imported from \(repo): \(item.fileName) — \(item.note)")
+                    : .error(localized: "Imported, but \(item.note)")
+                AppLog.info("LoRA imported from HF")
                 guard run == urlRun else { reload(); return }   // stale sheet writes forbidden; still refresh the list
                 urlProgress = 1
                 // Leave the outcome IN the sheet too — lastAction renders behind it, and a blank
-                // status here made a finished download look like it never happened.
+                // status here would make a finished download look like it never happened.
                 urlStatus = item.isCompatible
-                    ? "Imported “\(item.fileName)” to your library."
-                    : "Imported “\(item.fileName)”, but \(item.note)"
+                    ? L10n.tr("Imported “\(item.fileName)” to your library.")
+                    : L10n.tr("Imported “\(item.fileName)”, but \(item.note)")
                 urlStatusIsError = !item.isCompatible
             } catch {
+                // A permanent failure already removed its transfer; drop the emptied folder.
+                await Task.detached(priority: .utility) { Self.sweepURLImportStaging() }.value
                 guard run == urlRun else { reload(); return }   // stale writes forbidden; still refresh the list
                 // URLSession surfaces cancellation as URLError(.cancelled), not CancellationError.
                 if error is CancellationError || (error as? URLError)?.code == .cancelled {
-                    urlStatus = "Cancelled — fetched bytes are kept, the download resumes if you try again."
+                    urlStatus = L10n.tr("Cancelled — fetched bytes are kept, the download resumes if you try again.")
                     urlStatusIsError = false
                 } else {
                     urlStatus = error.localizedDescription
                     urlStatusIsError = true
-                    AppLog.error("LoRA URL import: \(error.localizedDescription)")
+                    AppLog.error("LoRA URL import failed")
                 }
             }
             reload()
         }
     }
 
-    /// Filesystem-safe staging subfolder for one repo+revision — a cancelled download from repo A
-    /// must never be resumed with repo B's bytes just because the basenames match.
-    nonisolated static func stagingKey(repo: String, revision: String) -> String {
-        String("\(repo)@\(revision)".map {
-            $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "." ? $0 : "-"
-        })
-    }
-
-    /// Delete EMPTY per-repo staging dirs under `LoRAs/.url-import` (and the root itself once
-    /// it's empty). Empty ONLY — a dir still holding a `.part`/`.chunks` is a resumable
-    /// download and must survive. These dirs are dot-prefixed (invisible to LoRAStore.discover
-    /// and to Finder), so nothing else would ever clean them. Never follows symlinks:
-    /// attributesOfItem doesn't resolve links, and only genuinely empty dirs are removed.
-    nonisolated static func sweepEmptyURLImportStaging() {
-        let fm = FileManager.default
-        let root = AppPaths.loras.appendingPathComponent(".url-import", isDirectory: true)
-        guard let subdirs = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
-        for dir in subdirs {
-            guard (try? fm.attributesOfItem(atPath: dir.path))?[.type] as? FileAttributeType == .typeDirectory,
-                  ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? ["…"]).isEmpty else { continue }
-            try? fm.removeItem(at: dir)
-        }
-        if ((try? fm.contentsOfDirectory(atPath: root.path)) ?? ["…"]).isEmpty {
-            try? fm.removeItem(at: root)
-        }
+    /// Sweep `LoRAs/.url-import` (dot-prefixed, invisible to discover and Finder): empty
+    /// per-source folders, and folders in the readable <owner-repo@revision> layout of
+    /// earlier builds. A digest-named folder still holding a partial is a resumable
+    /// download and survives. Runs at launch and after every URL import, as an admitted
+    /// operation: never beside Remove all data, never after Quit began.
+    nonisolated static func sweepURLImportStaging() {
+        guard let operation = try? AppOperationGate.shared.beginOperation() else { return }
+        defer { operation.finish() }
+        ResumableDownloader.sweepPrivateStaging(at: AppPaths.loras.appendingPathComponent(".url-import", isDirectory: true))
     }
 
     /// Abort the in-flight listing / check / download (partial `.part` data is kept for resume).

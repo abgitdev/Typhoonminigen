@@ -1,0 +1,1209 @@
+diff --git a/Sources/Flux2Core/Loading/MistralEncoder.swift b/Sources/Flux2Core/Loading/MistralEncoder.swift
+index 9dfa33c..4e14380 100644
+--- a/Sources/Flux2Core/Loading/MistralEncoder.swift
++++ b/Sources/Flux2Core/Loading/MistralEncoder.swift
+@@ -155,8 +155,7 @@ public class Flux2TextEncoder: @unchecked Sendable {
+ 
+             let description = result.text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+             imageDescriptions.append("Image \(imageNumber): \(description)")
+-            print("[VLM-Upsample] Image \(imageNumber) description: \(description)")
+-            fflush(stdout)
++            Flux2Debug.log("[VLM-Upsample] Image \(imageNumber) described (\(description.count) characters)")
+         }
+ 
+         // Build enhanced prompt with image context
+@@ -170,8 +169,7 @@ public class Flux2TextEncoder: @unchecked Sendable {
+         Generate an image that combines elements from the reference images according to the user's request.
+         """
+ 
+-        print("[VLM-Upsample] Enhanced prompt with image context:\n\(enhancedPrompt)")
+-        fflush(stdout)
++        Flux2Debug.log("[VLM-Upsample] Enhanced prompt with image context (\(enhancedPrompt.count) characters)")
+ 
+         // Use T2I upsampling mode (not I2I) because:
+         // - I2I mode is for single-image editing: "convert editing requests into 50-80 word instructions"
+@@ -185,8 +183,7 @@ public class Flux2TextEncoder: @unchecked Sendable {
+         )
+ 
+         let finalPrompt = chatResult.text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+-        print("[VLM-Upsample] Final enhanced prompt:\n\(finalPrompt)")
+-        fflush(stdout)
++        Flux2Debug.log("[VLM-Upsample] Final enhanced prompt (\(finalPrompt.count) characters)")
+ 
+         return finalPrompt
+         #else
+@@ -209,36 +206,30 @@ public class Flux2TextEncoder: @unchecked Sendable {
+             return []
+         }
+ 
+-        print("[VLM-DEBUG] Starting VLM interpretation for \(paths.count) image(s)")
+-        print("[VLM-DEBUG] isModelLoaded=\(FluxTextEncoders.shared.isModelLoaded), isVLMLoaded=\(FluxTextEncoders.shared.isVLMLoaded)")
+-        fflush(stdout)
++        Flux2Debug.log("[VLM-DEBUG] Starting VLM interpretation for \(paths.count) image(s)")
++        Flux2Debug.log("[VLM-DEBUG] isModelLoaded=\(FluxTextEncoders.shared.isModelLoaded), isVLMLoaded=\(FluxTextEncoders.shared.isVLMLoaded)")
+ 
+         // CRITICAL: Unload any existing text model before loading VLM
+         // The text model (MistralForCausalLM) and VLM (MistralVLM) use different architectures
+         // Loading VLM on top of text model can cause state corruption
+         if FluxTextEncoders.shared.isModelLoaded && !FluxTextEncoders.shared.isVLMLoaded {
+-            print("[VLM-DEBUG] Unloading text model before VLM load...")
+-            fflush(stdout)
++            Flux2Debug.log("[VLM-DEBUG] Unloading text model before VLM load...")
+             FluxTextEncoders.shared.unloadModel()
+             // Extra GPU memory clearing and synchronization
+             Memory.clearCache()
+             eval([])  // Force GPU synchronization
+-            print("[VLM-DEBUG] GPU cache cleared and synchronized")
+-            fflush(stdout)
++            Flux2Debug.log("[VLM-DEBUG] GPU cache cleared and synchronized")
+         }
+ 
+         // Load VLM if not already loaded
+         if !FluxTextEncoders.shared.isVLMLoaded {
+-            print("[VLM-DEBUG] Loading VLM model (8bit)...")
+-            fflush(stdout)
++            Flux2Debug.log("[VLM-DEBUG] Loading VLM model (8bit)...")
+ 
+             try await FluxTextEncoders.shared.loadVLMModel(variant: .mlx8bit) { progress, message in
+-                print("[VLM-DEBUG] VLM Download: \(Int(progress * 100))% - \(message)")
+-                fflush(stdout)
++                Flux2Debug.log("[VLM-DEBUG] VLM Download: \(Int(progress * 100))% - \(message)")
+             }
+ 
+-            print("[VLM-DEBUG] VLM loaded!")
+-            fflush(stdout)
++            Flux2Debug.log("[VLM-DEBUG] VLM loaded!")
+         }
+ 
+         var descriptions: [String] = []
+@@ -268,8 +259,7 @@ public class Flux2TextEncoder: @unchecked Sendable {
+             }
+ 
+             let i2iDescription = i2iResult.text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+-            print("[Step 1 - I2I] Image \(imageNumber) interpretation: \(i2iDescription)")
+-            fflush(stdout)
++            Flux2Debug.log("[Step 1 - I2I] Image \(imageNumber) interpreted (\(i2iDescription.count) characters)")
+ 
+             descriptions.append(i2iDescription)
+         }
+@@ -293,8 +283,7 @@ public class Flux2TextEncoder: @unchecked Sendable {
+             """
+         }
+ 
+-        print("[Step 2 - T2I] Enriching prompt for generation...")
+-        fflush(stdout)
++        Flux2Debug.log("[Step 2 - T2I] Enriching prompt for generation...")
+ 
+         // T2I upsampling: Transform the interpretation into a rich generation prompt
+         let t2iMessages = FluxConfig.buildMessages(prompt: combinedContext, mode: .upsamplingT2I)
+@@ -310,8 +299,7 @@ public class Flux2TextEncoder: @unchecked Sendable {
+         )
+ 
+         let finalPrompt = t2iResult.text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+-        print("[Step 2 - T2I] Final generation prompt: \(finalPrompt)")
+-        fflush(stdout)
++        Flux2Debug.log("[Step 2 - T2I] Final generation prompt (\(finalPrompt.count) characters)")
+ 
+         // Return the single enriched prompt (not per-image descriptions)
+         return [finalPrompt]
+@@ -379,8 +367,7 @@ public class Flux2TextEncoder: @unchecked Sendable {
+ 
+             let description = result.text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+             descriptions.append(description)
+-            print("[VLM-Interpret] Image \(imageNumber) description: \(description)")
+-            fflush(stdout)
++            Flux2Debug.log("[VLM-Interpret] Image \(imageNumber) described (\(description.count) characters)")
+         }
+ 
+         return descriptions
+diff --git a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+index 976462c..9d700b5 100644
+--- a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
++++ b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+@@ -931,8 +931,6 @@ public class Flux2Pipeline: @unchecked Sendable {
+                         """
+ 
+                         Flux2Debug.log("Prompt enriched with \(descriptions.count) VLM description(s)")
+-                        print("[VLM-Interpret] Enriched prompt:\n\(enrichedPrompt)")
+-                        fflush(stdout)
+                     }
+ 
+                     profiler.end("1b. VLM Interpretation")
+@@ -967,8 +965,6 @@ public class Flux2Pipeline: @unchecked Sendable {
+                         """
+ 
+                         Flux2Debug.log("Prompt enriched with \(descriptions.count) VLM description(s)")
+-                        print("[VLM-Interpret] Enriched prompt:\n\(enrichedPrompt)")
+-                        fflush(stdout)
+                     }
+ 
+                     // Step 4: Unload Mistral
+diff --git a/Sources/Flux2Core/Training/Control/TrainingController.swift b/Sources/Flux2Core/Training/Control/TrainingController.swift
+index 6ffd908..b616eee 100644
+--- a/Sources/Flux2Core/Training/Control/TrainingController.swift
++++ b/Sources/Flux2Core/Training/Control/TrainingController.swift
+@@ -229,7 +229,7 @@ public final class TrainingController: TrainingControllerProtocol, @unchecked Se
+         if FileManager.default.fileExists(atPath: checkpointFileURL.path) {
+             // Remove the file to acknowledge the request
+             try? FileManager.default.removeItem(at: checkpointFileURL)
+-            print("📸 Checkpoint requested via .checkpoint file")
++            Flux2Debug.log("📸 Checkpoint requested via .checkpoint file")
+             return true
+         }
+ 
+@@ -247,8 +247,8 @@ public final class TrainingController: TrainingControllerProtocol, @unchecked Se
+         lock.unlock()
+ 
+         notifyObservers { $0.trainingPaused(atStep: step) }
+-        print("⏸️  Training paused at step \(step)")
+-        print("   To resume: delete '\(pauseFileURL.path)' or call resume()")
++        Flux2Debug.log("⏸️  Training paused at step \(step)")
++        Flux2Debug.log("   To resume: delete the .pause file or call resume()")
+ 
+         // Poll until unpaused or stopped
+         while shouldPause() && !shouldStop() {
+@@ -264,7 +264,7 @@ public final class TrainingController: TrainingControllerProtocol, @unchecked Se
+         lock.unlock()
+ 
+         notifyObservers { $0.trainingResumed(atStep: step) }
+-        print("▶️  Training resumed")
++        Flux2Debug.log("▶️  Training resumed")
+ 
+         return true
+     }
+@@ -376,8 +376,8 @@ extension TrainingController {
+     public static func pauseTraining(outputDir: URL) throws {
+         let pauseFile = outputDir.appendingPathComponent(".pause")
+         FileManager.default.createFile(atPath: pauseFile.path, contents: nil)
+-        print("Created pause signal: \(pauseFile.path)")
+-        print("Training will pause after the current step completes.")
++        Flux2Debug.log("Created pause signal")
++        Flux2Debug.log("Training will pause after the current step completes.")
+     }
+ 
+     /// Remove pause file to resume training (for CLI use)
+@@ -385,9 +385,9 @@ extension TrainingController {
+         let pauseFile = outputDir.appendingPathComponent(".pause")
+         if FileManager.default.fileExists(atPath: pauseFile.path) {
+             try FileManager.default.removeItem(at: pauseFile)
+-            print("Removed pause signal. Training will resume.")
++            Flux2Debug.log("Removed pause signal. Training will resume.")
+         } else {
+-            print("Training is not paused (no .pause file found).")
++            Flux2Debug.log("Training is not paused (no .pause file found).")
+         }
+     }
+ 
+@@ -401,8 +401,8 @@ extension TrainingController {
+     public static func stopTraining(outputDir: URL) throws {
+         let stopFile = outputDir.appendingPathComponent(".stop")
+         FileManager.default.createFile(atPath: stopFile.path, contents: nil)
+-        print("Created stop signal: \(stopFile.path)")
+-        print("Training will stop after the current step and save a checkpoint.")
++        Flux2Debug.log("Created stop signal")
++        Flux2Debug.log("Training will stop after the current step and save a checkpoint.")
+     }
+ 
+     /// Clean up leftover control files from previous runs
+@@ -424,7 +424,7 @@ extension TrainingController {
+         }
+ 
+         if !cleaned.isEmpty {
+-            print("🧹 Cleaned up control files from previous run: \(cleaned.joined(separator: ", "))")
++            Flux2Debug.log("🧹 Cleaned up control files from previous run: \(cleaned.joined(separator: ", "))")
+         }
+     }
+ }
+diff --git a/Sources/Flux2Core/Training/Control/TrainingSession.swift b/Sources/Flux2Core/Training/Control/TrainingSession.swift
+index eb8e7b0..f603691 100644
+--- a/Sources/Flux2Core/Training/Control/TrainingSession.swift
++++ b/Sources/Flux2Core/Training/Control/TrainingSession.swift
+@@ -436,7 +436,7 @@ public final class TrainingSession: @unchecked Sendable {
+ 
+         case .autoResume:
+             guard let latest = TrainingState.findLatestCheckpoint(in: config.outputDir) else {
+-                print("No checkpoint found, starting fresh")
++                Flux2Debug.log("No checkpoint found, starting fresh")
+                 return (startStep: 0, optimizerState: nil, state: nil)
+             }
+ 
+@@ -448,7 +448,7 @@ public final class TrainingSession: @unchecked Sendable {
+             let checkpointDir = latest.stateURL.deletingLastPathComponent()
+             let optimizerStateURL = checkpointDir.appendingPathComponent("optimizer_state.safetensors")
+ 
+-            print("Resuming from checkpoint at step \(latest.step)")
++            Flux2Debug.log("Resuming from checkpoint at step \(latest.step)")
+             return (
+                 startStep: latest.step,
+                 optimizerState: FileManager.default.fileExists(atPath: optimizerStateURL.path) ? optimizerStateURL : nil,
+@@ -469,7 +469,7 @@ public final class TrainingSession: @unchecked Sendable {
+ 
+             let optimizerStateURL = checkpointDir.appendingPathComponent("optimizer_state.safetensors")
+ 
+-            print("Resuming from checkpoint at step \(step)")
++            Flux2Debug.log("Resuming from checkpoint at step \(step)")
+             return (
+                 startStep: step,
+                 optimizerState: FileManager.default.fileExists(atPath: optimizerStateURL.path) ? optimizerStateURL : nil,
+diff --git a/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift b/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
+index ae4b538..45dc685 100644
+--- a/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
++++ b/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
+@@ -310,40 +310,36 @@ public final class SimpleLoRATrainer {
+         trainingState?.totalSteps = config.maxSteps
+         try await controller?.preparationBarrier()
+ 
+-        print("=".repeating(60))
+-        print("SimpleLoRATrainer - Ostris-compatible training")
+-        print("=".repeating(60))
+-        print()
++        Flux2Debug.log("=".repeating(60))
++        Flux2Debug.log("SimpleLoRATrainer - Ostris-compatible training")
++        Flux2Debug.log("=".repeating(60))
+         if startStep > 0 {
+-            print("RESUMING from step \(startStep)")
+-            print()
+-        }
+-        print("Configuration:")
+-        print("  Rank: \(config.rank), Alpha: \(config.alpha)")
+-        print("  Learning rate: \(config.learningRate)")
+-        print("  Weight decay: \(config.weightDecay)")
+-        print("  Max steps: \(config.maxSteps)")
+-        print("  Timestep sampling: \(config.timestepSampling.rawValue)")
+-        print("  Loss weighting: \(config.lossWeighting.rawValue)")
+-        print("  EMA: DISABLED (like Ostris)")
++            Flux2Debug.log("RESUMING from step \(startStep)")
++        }
++        Flux2Debug.log("Configuration:")
++        Flux2Debug.log("  Rank: \(config.rank), Alpha: \(config.alpha)")
++        Flux2Debug.log("  Learning rate: \(config.learningRate)")
++        Flux2Debug.log("  Weight decay: \(config.weightDecay)")
++        Flux2Debug.log("  Max steps: \(config.maxSteps)")
++        Flux2Debug.log("  Timestep sampling: \(config.timestepSampling.rawValue)")
++        Flux2Debug.log("  Loss weighting: \(config.lossWeighting.rawValue)")
++        Flux2Debug.log("  EMA: DISABLED (like Ostris)")
+         if config.dopEnabled && config.triggerWord != nil {
+-            print("  DOP: ENABLED (trigger='\(config.triggerWord!)', class='\(config.dopPreservationClass)', multiplier=\(config.dopMultiplier))")
++            Flux2Debug.log("  DOP: ENABLED (multiplier=\(config.dopMultiplier))")
+         } else {
+-            print("  DOP: DISABLED")
++            Flux2Debug.log("  DOP: DISABLED")
+         }
+-        print()
+-        print("Dataset:")
+-        print("  Latents: \(cachedLatents.count)")
+-        print("  Unique captions: \(cachedEmbeddings.count)")
++        Flux2Debug.log("Dataset:")
++        Flux2Debug.log("  Latents: \(cachedLatents.count)")
++        Flux2Debug.log("  Unique captions: \(cachedEmbeddings.count)")
+         let i2iSamples = cachedLatents.filter { $0.controlLatent != nil }.count
+         if i2iSamples > 0 {
+-            print("  I2I samples: \(i2iSamples)/\(cachedLatents.count)")
+-            print("  Control dropout: \(Int(config.controlDropout * 100))%")
++            Flux2Debug.log("  I2I samples: \(i2iSamples)/\(cachedLatents.count)")
++            Flux2Debug.log("  Control dropout: \(Int(config.controlDropout * 100))%")
+         }
+-        print()
+         
+         // Pre-cache position IDs for all resolutions
+-        print("Pre-caching position IDs...")
++        Flux2Debug.log("Pre-caching position IDs...")
+         let hasI2ISamples = cachedLatents.contains { $0.controlLatent != nil }
+         let uniqueResolutions = Set(cachedLatents.map { "\($0.width)x\($0.height)" })
+         for res in uniqueResolutions {
+@@ -371,8 +367,7 @@ public final class SimpleLoRATrainer {
+             }
+             positionIdCache[res] = (txtIds: txtIds, imgIds: imgIds, refImgIds: refImgIds)
+         }
+-        print("  Cached \(uniqueResolutions.count) resolutions\(hasI2ISamples ? " (with I2I reference IDs)" : "")")
+-        print()
++        Flux2Debug.log("  Cached \(uniqueResolutions.count) resolutions\(hasI2ISamples ? " (with I2I reference IDs)" : "")")
+ 
+         try await controller?.preparationBarrier()
+         // Generate baseline images (WITHOUT LoRA) for comparison
+@@ -385,7 +380,7 @@ public final class SimpleLoRATrainer {
+             // preservation captions. The textEncoder closure will reload on demand,
+             // but we force a reload here to make the flow more explicit.
+             if let textEncoderClosure = textEncoder, config.dopEnabled && config.triggerWord != nil {
+-                print("Reloading text encoder for DOP setup...")
++                Flux2Debug.log("Reloading text encoder for DOP setup...")
+                 // Trigger reload by encoding a dummy prompt
+                 _ = try? await textEncoderClosure("")
+             }
+@@ -393,7 +388,7 @@ public final class SimpleLoRATrainer {
+ 
+         try await controller?.preparationBarrier()
+         // Inject LoRA into transformer
+-        print("Injecting LoRA...")
++        Flux2Debug.log("Injecting LoRA...")
+         transformer.applyLoRA(
+             rank: config.rank,
+             alpha: config.alpha,
+@@ -406,20 +401,19 @@ public final class SimpleLoRATrainer {
+             // This is more robust than reconstructing from startStep
+             let checkpointDir = optimizerStatePath.deletingLastPathComponent()
+             let loraPath = checkpointDir.appendingPathComponent("lora.safetensors")
+-            print("Loading LoRA weights from checkpoint...")
++            Flux2Debug.log("Loading LoRA weights from checkpoint...")
+             try loadLoRACheckpoint(transformer: transformer, from: loraPath)
+-            print("  Loaded from: \(checkpointDir.lastPathComponent)/\(loraPath.lastPathComponent)")
++            Flux2Debug.log("  Loaded from the checkpoint folder")
+         } else if startStep > 0 || resumedState != nil {
+             // Fallback: construct path from step number (for backwards compatibility)
+             let checkpointDir = config.outputDir.appendingPathComponent("checkpoint_\(String(format: "%06d", startStep))")
+             let loraPath = checkpointDir.appendingPathComponent("lora.safetensors")
+-            print("Loading LoRA weights from checkpoint...")
++            Flux2Debug.log("Loading LoRA weights from checkpoint...")
+             try loadLoRACheckpoint(transformer: transformer, from: loraPath)
+-            print("  Loaded from: \(loraPath.lastPathComponent)")
++            Flux2Debug.log("  Loaded from the checkpoint folder")
+         }
+         let loraParamCount = transformer.loraParameterCount
+-        print("  LoRA parameters: \(loraParamCount)")
+-        print()
++        Flux2Debug.log("  LoRA parameters: \(loraParamCount)")
+ 
+         // Freeze base model, unfreeze LoRA
+         transformer.freeze(recursive: true)
+@@ -437,10 +431,9 @@ public final class SimpleLoRATrainer {
+ 
+         // Load optimizer state if resuming
+         if let optimizerStateURL = optimizerState {
+-            print("Loading optimizer state from checkpoint...")
++            Flux2Debug.log("Loading optimizer state from checkpoint...")
+             try loadOptimizerState(optimizer: optimizer, from: optimizerStateURL, parameters: transformer.trainableParameters())
+-            print("  Optimizer state restored")
+-            print()
++            Flux2Debug.log("  Optimizer state restored")
+         }
+         
+         // Create cached valueAndGrad function
+@@ -453,7 +446,7 @@ public final class SimpleLoRATrainer {
+         // recomputed during backward instead of stored, trading ~2x compute for ~50% less memory.
+         if useGradientCheckpointing {
+             transformer.gradientCheckpointing = true
+-            print("  Gradient checkpointing: ENABLED (layer-wise, ~2x forward compute for ~50% less memory)")
++            Flux2Debug.log("  Gradient checkpointing: ENABLED (layer-wise, ~2x forward compute for ~50% less memory)")
+         }
+ 
+         func lossFunction(model: Flux2Transformer2DModel, arrays: [MLXArray]) -> [MLXArray] {
+@@ -520,10 +513,8 @@ public final class SimpleLoRATrainer {
+         // Prevents LoRA from affecting outputs when trigger word is not present
+         let dopEnabled = config.dopEnabled && config.triggerWord != nil
+         if dopEnabled {
+-            print("Setting up DOP (Differential Output Preservation)...")
+-            print("  Trigger word: '\(config.triggerWord!)'")
+-            print("  Preservation class: '\(config.dopPreservationClass)'")
+-            print("  Multiplier: \(config.dopMultiplier)")
++            Flux2Debug.log("Setting up DOP (Differential Output Preservation)...")
++            Flux2Debug.log("  Multiplier: \(config.dopMultiplier)")
+             
+             // Create preservation captions (trigger word → preservation class).
+             // NOTE: callers may key `cachedEmbeddings` by image FILENAME instead of
+@@ -541,7 +532,7 @@ public final class SimpleLoRATrainer {
+ 
+             // Encode preservation embeddings
+             if let textEncoder = textEncoder {
+-                print("  Encoding \(captionToPreservationCaption.count) preservation captions...")
++                Flux2Debug.log("  Encoding \(captionToPreservationCaption.count) preservation captions...")
+                 // Encode each unique caption text once and share the embedding
+                 // (filename keys can map many entries to the same caption)
+                 var embeddingByCaptionText: [String: MLXArray] = [:]
+@@ -564,13 +555,13 @@ public final class SimpleLoRATrainer {
+                         } catch {
+                             if error is CancellationError { throw error }
+                             controller?.notifyWarning("dop-caption-skipped")
+-                            print("  Warning: Failed to encode preservation caption: \(error)")
++                            Flux2Debug.log("  Warning: Failed to encode a preservation caption (\(type(of: error)))")
+                         }
+                     }
+                 }
+-                print("  Encoded \(preservationEmbeddings.count) preservation embeddings (\(embeddingByCaptionText.count) unique)")
++                Flux2Debug.log("  Encoded \(preservationEmbeddings.count) preservation embeddings (\(embeddingByCaptionText.count) unique)")
+             } else {
+-                print("  Warning: textEncoder not provided, DOP disabled")
++                Flux2Debug.log("  Warning: textEncoder not provided, DOP disabled")
+                 controller?.notifyWarning("dop-disabled")
+             }
+             
+@@ -610,17 +601,15 @@ public final class SimpleLoRATrainer {
+             }
+             
+             cachedDOPLossAndGrad = valueAndGrad(model: transformer, dopLossFunction)
+-            print("  DOP ready ✓")
+-            print()
++            Flux2Debug.log("  DOP ready ✓")
+         } else if config.dopEnabled && config.triggerWord == nil {
+-            print("Warning: DOP enabled but triggerWord not set, DOP disabled")
++            Flux2Debug.log("Warning: DOP enabled but triggerWord not set, DOP disabled")
+             controller?.notifyWarning("dop-disabled")
+-            print()
+         }
+         
+         // CRITICAL: Force memory cleanup before training loop
+         // This ensures no lazy computation graphs are pending and frees GPU cache
+-        print("Preparing memory for training...")
++        Flux2Debug.log("Preparing memory for training...")
+         eval(transformer.trainableParameters())  // Materialize all LoRA parameters
+         eval(cachedLatents.map { $0.latent })    // Materialize all latents
+         eval(cachedLatents.compactMap { $0.controlLatent })  // Materialize control latents
+@@ -659,16 +648,16 @@ public final class SimpleLoRATrainer {
+ 
+                 return [losses[0]]
+             }
+-            print("  Compiled training step: ENABLED (experimental, ~5-15% speedup)")
++            Flux2Debug.log("  Compiled training step: ENABLED (experimental, ~5-15% speedup)")
+         } else if config.compileTraining {
+-            print("  Compiled training step: DISABLED (incompatible with gradient checkpointing, DOP, I2I, or accumulation)")
++            Flux2Debug.log("  Compiled training step: DISABLED (incompatible with gradient checkpointing, DOP, I2I, or accumulation)")
+         }
+ 
+-        print("Starting training...")
++        Flux2Debug.log("Starting training...")
+         if config.gradientAccumulationSteps > 1 {
+-            print("  Gradient accumulation: \(config.gradientAccumulationSteps) steps (effective batch = \(config.batchSize * config.gradientAccumulationSteps))")
++            Flux2Debug.log("  Gradient accumulation: \(config.gradientAccumulationSteps) steps (effective batch = \(config.batchSize * config.gradientAccumulationSteps))")
+         }
+-        print("-".repeating(60))
++        Flux2Debug.log("-".repeating(60))
+ 
+         // Gradient accumulation state
+         var accumulatedGrads: NestedDictionary<String, MLXArray>? = nil
+@@ -691,7 +680,7 @@ public final class SimpleLoRATrainer {
+         // target — the closed range below would trap fatally. Finish gracefully.
+         guard startStep < config.maxSteps else {
+             let message = "Nothing to train: resume step \(startStep) already at the target \(config.maxSteps)."
+-            print(message)
++            Flux2Debug.log(message)
+             return segmentOutcome(.completed)
+         }
+         let firstStep = startStep + 1
+@@ -706,11 +695,11 @@ public final class SimpleLoRATrainer {
+             }
+             if let ctrl = controller {
+                 if ctrl.shouldForceStop() {
+-                    print("\n⛔ Force stop requested")
++                    Flux2Debug.log("\n⛔ Force stop requested")
+                     return segmentOutcome(.stopped)
+                 }
+                 if ctrl.shouldStop() {
+-                    print("\n🛑 Stop requested, saving checkpoint...")
++                    Flux2Debug.log("\n🛑 Stop requested, saving checkpoint...")
+                     if currentStep > 0 {
+                         try await saveCheckpoint(step: currentStep, transformer: transformer, optimizer: optimizer, accumulatedGrads: accumulatedGrads)
+                     }
+@@ -718,11 +707,11 @@ public final class SimpleLoRATrainer {
+                 }
+                 // Check for pause - save checkpoint BEFORE entering pause
+                 if ctrl.shouldPause() {
+-                    print("\n⏸️  Pause requested, saving checkpoint first...")
++                    Flux2Debug.log("\n⏸️  Pause requested, saving checkpoint first...")
+                     if currentStep > 0 {
+                         try await saveCheckpoint(step: currentStep, transformer: transformer, optimizer: optimizer, accumulatedGrads: accumulatedGrads)
+                     }
+-                    print("   Checkpoint saved. You can safely quit or wait for resume.")
++                    Flux2Debug.log("   Checkpoint saved. You can safely quit or wait for resume.")
+ 
+                     // Now wait while paused
+                     if !ctrl.waitWhilePaused() {
+@@ -743,7 +732,7 @@ public final class SimpleLoRATrainer {
+             // Assume caption matches filename pattern
+             let caption = findCaption(for: latentEntry.filename, in: cachedEmbeddings)
+             guard let embeddingEntry = cachedEmbeddings[caption] else {
+-                print("Warning: No embedding for caption '\(caption)', skipping")
++                Flux2Debug.log("Warning: No embedding for a caption, skipping")
+                 controller?.notifyWarning("training-embedding-skipped")
+                 continue
+             }
+@@ -795,8 +784,7 @@ public final class SimpleLoRATrainer {
+                         }
+                     }
+                 }
+-                print(logLine)
+-                fflush(stdout)  // Force immediate output for non-interactive mode
++                Flux2Debug.log(logLine)
+ 
+                 // Record loss for learning curve
+                 lossHistory.append((step: step, loss: mainLoss))
+@@ -853,9 +841,8 @@ public final class SimpleLoRATrainer {
+     private func saveFinalWeights(from transformer: Flux2Transformer2DModel) throws {
+         let finalPath = config.outputDir.appendingPathComponent("lora_final.safetensors")
+         try saveLoRAWeights(from: transformer, to: finalPath)
+-        print()
+-        print("Training weights finalized.")
+-        print("Final weights saved to: \(finalPath.path)")
++        Flux2Debug.log("Training weights finalized.")
++        Flux2Debug.log("Final weights saved")
+         
+         // Analyze final weight magnitudes
+         let loraParams = transformer.getLoRAParameters()
+@@ -871,11 +858,10 @@ public final class SimpleLoRATrainer {
+             count += 1
+         }
+         let avgMagnitude = count > 0 ? totalMagnitude / Float(count) : 0
+-        print()
+-        print("Weight Analysis:")
+-        print("  Mean |delta_W|: \(String(format: "%.6f", avgMagnitude))")
+-        print("  Max |delta_W|: \(String(format: "%.6f", maxMagnitude))")
+-        print("  LoRA layers: \(count)")
++        Flux2Debug.log("Weight Analysis:")
++        Flux2Debug.log("  Mean |delta_W|: \(String(format: "%.6f", avgMagnitude))")
++        Flux2Debug.log("  Max |delta_W|: \(String(format: "%.6f", maxMagnitude))")
++        Flux2Debug.log("  LoRA layers: \(count)")
+         
+         isRunning = false
+     }
+@@ -1729,8 +1715,7 @@ public final class SimpleLoRATrainer {
+     /// Generate baseline images WITHOUT LoRA for comparison
+     /// Called at the beginning of training before any LoRA weights are applied
+     func generateBaselineImages() async throws {
+-        print("Generating baseline images (no LoRA)...")
+-        fflush(stdout)
++        Flux2Debug.log("Generating baseline images (no LoRA)...")
+ 
+         // Create baseline subdirectory
+         let baselineDir = config.outputDir.appendingPathComponent("baseline")
+@@ -1774,8 +1759,7 @@ public final class SimpleLoRATrainer {
+                 // Generate 512x512 if requested
+                 if promptConfig.is512 {
+                     try await controller?.preparationBarrier()
+-                    print("  [\(index + 1)/\(config.validationPrompts.count)] 512x512\(triggerSuffix)\(i2iSuffix): \(promptConfig.prompt.prefix(40))...")
+-                    fflush(stdout)
++                    Flux2Debug.log("  [\(index + 1)/\(config.validationPrompts.count)] 512x512\(triggerSuffix)\(i2iSuffix)...")
+                     let result: Flux2GenerationResult
+                     if let refImages = referenceImages {
+                         result = try await pipeline.generateImageToImageWithResult(
+@@ -1799,15 +1783,14 @@ public final class SimpleLoRATrainer {
+                     }
+                     let imagePath = baselineDir.appendingPathComponent("prompt_\(index)\(triggerSuffix)\(i2iSuffix)_512x512.png")
+                     try saveImage(result.image, to: imagePath)
+-                    print("    Saved: baseline/\(imagePath.lastPathComponent)")
++                    Flux2Debug.log("    Saved: baseline/\(imagePath.lastPathComponent)")
+                     try await controller?.preparationBarrier()
+                 }
+ 
+                 // Generate 1024x1024 if requested
+                 if promptConfig.is1024 {
+                     try await controller?.preparationBarrier()
+-                    print("  [\(index + 1)/\(config.validationPrompts.count)] 1024x1024\(triggerSuffix)\(i2iSuffix): \(promptConfig.prompt.prefix(40))...")
+-                    fflush(stdout)
++                    Flux2Debug.log("  [\(index + 1)/\(config.validationPrompts.count)] 1024x1024\(triggerSuffix)\(i2iSuffix)...")
+                     let result: Flux2GenerationResult
+                     if let refImages = referenceImages {
+                         result = try await pipeline.generateImageToImageWithResult(
+@@ -1831,7 +1814,7 @@ public final class SimpleLoRATrainer {
+                     }
+                     let imagePath = baselineDir.appendingPathComponent("prompt_\(index)\(triggerSuffix)\(i2iSuffix)_1024x1024.png")
+                     try saveImage(result.image, to: imagePath)
+-                    print("    Saved: baseline/\(imagePath.lastPathComponent)")
++                    Flux2Debug.log("    Saved: baseline/\(imagePath.lastPathComponent)")
+                     try await controller?.preparationBarrier()
+                 }
+             }
+@@ -1845,8 +1828,6 @@ public final class SimpleLoRATrainer {
+         await pipeline.clearAll()
+         StreamOrDevice.default.stream.synchronize()
+         MLX.Memory.clearCache()
+-        print()
+-        fflush(stdout)
+     }
+ 
+     // MARK: - Validation Image Generation (using DISTILLED model)
+@@ -1859,8 +1840,7 @@ public final class SimpleLoRATrainer {
+         checkpointDir: URL,
+         step: Int
+     ) async throws {
+-        print("  Generating validation images...")
+-        fflush(stdout)
++        Flux2Debug.log("  Generating validation images...")
+ 
+         let request = try TrainingPreviewRequest.load(in: checkpointDir, step: step, config: config, modelType: modelType)
+             ?? TrainingPreviewRequest(step: step, config: config, modelType: modelType)
+@@ -1913,8 +1893,7 @@ public final class SimpleLoRATrainer {
+                 if promptConfig.is512,
+                    !generatedImages.contains(where: { $0.lastPathComponent == "prompt_\(index)\(triggerSuffix)\(i2iSuffix)_512x512.png" }) {
+                     try await controller?.preparationBarrier()
+-                    print("    [\(index + 1)/\(config.validationPrompts.count)] 512x512\(triggerSuffix)\(i2iSuffix)...")
+-                    fflush(stdout)
++                    Flux2Debug.log("    [\(index + 1)/\(config.validationPrompts.count)] 512x512\(triggerSuffix)\(i2iSuffix)...")
+                     let result: Flux2GenerationResult
+                     if let refImages = referenceImages {
+                         result = try await pipeline.generateImageToImageWithResult(
+@@ -1944,7 +1923,7 @@ public final class SimpleLoRATrainer {
+                     try JSONEncoder().encode(generatedImages.map(\.lastPathComponent)).write(
+                         to: checkpointDir.appendingPathComponent("validation_images.json"), options: .atomic)
+                     controller?.notifyValidationCompleted(step: step, images: generatedImages)
+-                    print("      Saved: \(imagePath.lastPathComponent)")
++                    Flux2Debug.log("      Saved: \(imagePath.lastPathComponent)")
+                     try await controller?.preparationBarrier()
+                 }
+ 
+@@ -1952,8 +1931,7 @@ public final class SimpleLoRATrainer {
+                 if promptConfig.is1024,
+                    !generatedImages.contains(where: { $0.lastPathComponent == "prompt_\(index)\(triggerSuffix)\(i2iSuffix)_1024x1024.png" }) {
+                     try await controller?.preparationBarrier()
+-                    print("    [\(index + 1)/\(config.validationPrompts.count)] 1024x1024\(triggerSuffix)\(i2iSuffix)...")
+-                    fflush(stdout)
++                    Flux2Debug.log("    [\(index + 1)/\(config.validationPrompts.count)] 1024x1024\(triggerSuffix)\(i2iSuffix)...")
+                     let result: Flux2GenerationResult
+                     if let refImages = referenceImages {
+                         result = try await pipeline.generateImageToImageWithResult(
+@@ -1983,7 +1961,7 @@ public final class SimpleLoRATrainer {
+                     try JSONEncoder().encode(generatedImages.map(\.lastPathComponent)).write(
+                         to: checkpointDir.appendingPathComponent("validation_images.json"), options: .atomic)
+                     controller?.notifyValidationCompleted(step: step, images: generatedImages)
+-                    print("      Saved: \(imagePath.lastPathComponent)")
++                    Flux2Debug.log("      Saved: \(imagePath.lastPathComponent)")
+                     try await controller?.preparationBarrier()
+                 }
+             }
+@@ -1994,13 +1972,12 @@ public final class SimpleLoRATrainer {
+             MLX.Memory.clearCache()
+             throw error
+         }
+-        print("    Unloading validation pipeline...")
++        Flux2Debug.log("    Unloading validation pipeline...")
+         await pipeline.clearAll()
+         StreamOrDevice.default.stream.synchronize()
+         MLX.Memory.clearCache()
+ 
+-        print("    Validation complete, memory released")
+-        fflush(stdout)
++        Flux2Debug.log("    Validation complete, memory released")
+     }
+     
+     private func saveImage(_ image: CGImage, to url: URL) throws {
+diff --git a/Sources/FluxTextEncoders/Configuration/TextEncoderModelRegistry.swift b/Sources/FluxTextEncoders/Configuration/TextEncoderModelRegistry.swift
+index 4ff7549..d6d158a 100644
+--- a/Sources/FluxTextEncoders/Configuration/TextEncoderModelRegistry.swift
++++ b/Sources/FluxTextEncoders/Configuration/TextEncoderModelRegistry.swift
+@@ -675,39 +675,35 @@ public final class TextEncoderModelRegistry {
+     // MARK: - Print Methods
+     
+     public func printAvailableModels() {
+-        print("\nAvailable Mistral Small 3.2 Models:")
+-        print("=".padding(toLength: 70, withPad: "=", startingAt: 0))
++        FluxDebug.log("\nAvailable Mistral Small 3.2 Models:")
++        FluxDebug.log("=".padding(toLength: 70, withPad: "=", startingAt: 0))
+ 
+         for model in models {
+             let isDownloaded = TextEncoderModelDownloader.isModelDownloaded(model)
+             let status = isDownloaded ? "Downloaded" : "Not downloaded"
+ 
+-            print("\n  \(model.name)")
+-            print("  ID: \(model.id)")
+-            print("  Repo: \(model.repoId)")
+-            print("  Size: \(model.variant.estimatedSize)")
+-            print("  Status: \(status)")
+-
+-            if isDownloaded, let path = TextEncoderModelDownloader.findModelPath(for: model) {
+-                print("  Path: \(path.path)")
+-            }
++            FluxDebug.log("\n  \(model.name)")
++            FluxDebug.log("  ID: \(model.id)")
++            FluxDebug.log("  Repo: \(model.repoId)")
++            FluxDebug.log("  Size: \(model.variant.estimatedSize)")
++            FluxDebug.log("  Status: \(status)")
+         }
+ 
+-        print("\n" + "=".padding(toLength: 70, withPad: "=", startingAt: 0))
++        FluxDebug.log("\n" + "=".padding(toLength: 70, withPad: "=", startingAt: 0))
+     }
+     
+     public func printAvailableQwen3Models() {
+-        print("\nAvailable Qwen3 Models (for FLUX.2 Klein):")
+-        print("=".padding(toLength: 70, withPad: "=", startingAt: 0))
++        FluxDebug.log("\nAvailable Qwen3 Models (for FLUX.2 Klein):")
++        FluxDebug.log("=".padding(toLength: 70, withPad: "=", startingAt: 0))
+         
+         for model in qwen3Models {
+-            print("\n  \(model.name)")
+-            print("  ID: \(model.id)")
+-            print("  Repo: \(model.repoId)")
+-            print("  Size: \(model.variant.estimatedSize)")
+-            print("  For: \(model.variant.kleinVariant.displayName)")
++            FluxDebug.log("\n  \(model.name)")
++            FluxDebug.log("  ID: \(model.id)")
++            FluxDebug.log("  Repo: \(model.repoId)")
++            FluxDebug.log("  Size: \(model.variant.estimatedSize)")
++            FluxDebug.log("  For: \(model.variant.kleinVariant.displayName)")
+         }
+         
+-        print("\n" + "=".padding(toLength: 70, withPad: "=", startingAt: 0))
++        FluxDebug.log("\n" + "=".padding(toLength: 70, withPad: "=", startingAt: 0))
+     }
+ }
+diff --git a/Sources/FluxTextEncoders/FluxTextEncoders.swift b/Sources/FluxTextEncoders/FluxTextEncoders.swift
+index c61e788..96fb1ab 100644
+--- a/Sources/FluxTextEncoders/FluxTextEncoders.swift
++++ b/Sources/FluxTextEncoders/FluxTextEncoders.swift
+@@ -127,7 +127,7 @@ public final class FluxTextEncoders: @unchecked Sendable {
+     public func loadVLMModel(from path: String) throws {
+         let debug = ProcessInfo.processInfo.environment["VLM_DEBUG"] != nil
+ 
+-        if debug { print("[Core] Loading VLM from \(path)"); fflush(stdout) }
++        if debug { print("[Core] Loading VLM"); fflush(stdout) }
+ 
+         // Load tokenizer
+         tokenizer = TekkenTokenizer(modelPath: path)
+@@ -186,54 +186,53 @@ public final class FluxTextEncoders: @unchecked Sendable {
+     ///   - modelPath: Local path to Qwen3 model
+     @MainActor
+     public func loadKleinModel(variant: KleinVariant, from modelPath: String) async throws {
+-        print("[Klein] Loading Qwen3 model for \(variant.displayName)")
+-        print("[Klein] Model path: \(modelPath)")
++        FluxDebug.log("[Klein] Loading Qwen3 model for \(variant.displayName)")
+ 
+         // Verify path exists
+         let fileManager = FileManager.default
+         guard fileManager.fileExists(atPath: modelPath) else {
+-            print("[Klein] ERROR: Path does not exist: \(modelPath)")
++            FluxDebug.log("[Klein] ERROR: Model path does not exist")
+             throw FluxEncoderError.invalidInput("Model path does not exist: \(modelPath)")
+         }
+ 
+         // Check for required files
+         let configPath = "\(modelPath)/config.json"
+         let tokenizerPath = "\(modelPath)/tokenizer.json"
+-        print("[Klein] config.json exists: \(fileManager.fileExists(atPath: configPath))")
+-        print("[Klein] tokenizer.json exists: \(fileManager.fileExists(atPath: tokenizerPath))")
++        FluxDebug.log("[Klein] config.json exists: \(fileManager.fileExists(atPath: configPath))")
++        FluxDebug.log("[Klein] tokenizer.json exists: \(fileManager.fileExists(atPath: tokenizerPath))")
+ 
+         // Load Qwen3 model
+-        print("[Klein] Loading model weights...")
++        FluxDebug.log("[Klein] Loading model weights...")
+         qwen3Model = try Qwen3ForCausalLM.load(from: modelPath)
+-        print("[Klein] Model weights loaded successfully")
++        FluxDebug.log("[Klein] Model weights loaded successfully")
+ 
+         // CRITICAL: Limit GPU cache to prevent memory accumulation during repeated inference
+         // This is essential for training where encode() is called many times
+         // Without this limit, the GPU cache grows unbounded
+         Memory.cacheLimit = 512 * 1024 * 1024  // 512 MB cache limit
+-        print("[Klein] GPU cache limit set to 512 MB")
++        FluxDebug.log("[Klein] GPU cache limit set to 512 MB")
+ 
+         // Enable AGGRESSIVE memory optimization to prevent computation graph accumulation
+         // Use aggressive preset: eval every 4 layers with cache clearing
+         qwen3Model?.model.memoryConfig = .aggressive
+-        print("[Klein] Memory optimization enabled (aggressive: eval every 4 layers + cache clear)")
++        FluxDebug.log("[Klein] Memory optimization enabled (aggressive: eval every 4 layers + cache clear)")
+ 
+         // Load tokenizer using HuggingFace Tokenizers library
+         // Use from(modelFolder:) for local paths (not from(pretrained:) which treats path as Hub ID)
+-        print("[Klein] Loading tokenizer from local path...")
++        FluxDebug.log("[Klein] Loading tokenizer from local path...")
+         let modelFolderURL = URL(fileURLWithPath: modelPath)
+         qwen3Tokenizer = try await AutoTokenizer.from(modelFolder: modelFolderURL)
+-        print("[Klein] Tokenizer loaded successfully")
++        FluxDebug.log("[Klein] Tokenizer loaded successfully")
+ 
+         // Create Klein embedding extractor and Qwen3 generator
+         if let model = qwen3Model, let tokenizer = qwen3Tokenizer {
+             kleinExtractor = KleinEmbeddingExtractor(model: model, tokenizer: tokenizer, variant: variant)
+             qwen3Generator = Qwen3Generator(model: model, tokenizer: tokenizer)
+             loadedKleinVariant = variant
+-            print("[Klein] Extractor and generator created")
++            FluxDebug.log("[Klein] Extractor and generator created")
+         }
+ 
+-        print("[Klein] Klein model loaded successfully for \(variant.displayName)")
++        FluxDebug.log("[Klein] Klein model loaded successfully for \(variant.displayName)")
+     }
+     
+     /// Load Qwen3 model for Klein embeddings with automatic download
+@@ -262,13 +261,13 @@ public final class FluxTextEncoders: @unchecked Sendable {
+             throw FluxEncoderError.invalidInput("Qwen3 model variant not found: \(modelVariant)")
+         }
+ 
+-        print("[Klein] Loading variant: \(modelVariant), repoId: \(modelInfo.repoId)")
++        FluxDebug.log("[Klein] Loading variant: \(modelVariant), repoId: \(modelInfo.repoId)")
+ 
+         // Download model (or get existing path)
+         let downloader = TextEncoderModelDownloader(hfToken: hfToken)
+         let modelPath = try await downloader.downloadQwen3(modelInfo, progress: progress)
+ 
+-        print("[Klein] Model path resolved: \(modelPath.path)")
++        FluxDebug.log("[Klein] Model path resolved")
+ 
+         // Load from downloaded path
+         try await loadKleinModel(variant: variant, from: modelPath.path)
+@@ -298,8 +297,7 @@ public final class FluxTextEncoders: @unchecked Sendable {
+     /// This replaces the standard Qwen3 text encoder with Qwen3-VL (language component only)
+     @MainActor
+     public func loadKleinVLModel(variant: KleinVariant, from modelPath: String) async throws {
+-        print("[Klein-VL] Loading Qwen3-VL model for \(variant.displayName)")
+-        print("[Klein-VL] Model path: \(modelPath)")
++        FluxDebug.log("[Klein-VL] Loading Qwen3-VL model for \(variant.displayName)")
+ 
+         let fileManager = FileManager.default
+         guard fileManager.fileExists(atPath: modelPath) else {
+@@ -307,19 +305,19 @@ public final class FluxTextEncoders: @unchecked Sendable {
+         }
+ 
+         // Load Qwen3-VL model (language component only — skips visual.* weights)
+-        print("[Klein-VL] Loading model weights (language only, skipping vision encoder)...")
++        FluxDebug.log("[Klein-VL] Loading model weights (language only, skipping vision encoder)...")
+         qwen3VLModel = try Qwen3VLForCausalLM.load(from: modelPath)
+-        print("[Klein-VL] Model weights loaded successfully")
++        FluxDebug.log("[Klein-VL] Model weights loaded successfully")
+ 
+         Memory.cacheLimit = 512 * 1024 * 1024
+         qwen3VLModel?.model.memoryConfig = .aggressive
+-        print("[Klein-VL] Memory optimization enabled")
++        FluxDebug.log("[Klein-VL] Memory optimization enabled")
+ 
+         // Load tokenizer
+-        print("[Klein-VL] Loading tokenizer...")
++        FluxDebug.log("[Klein-VL] Loading tokenizer...")
+         let modelFolderURL = URL(fileURLWithPath: modelPath)
+         qwen3VLTokenizer = try await AutoTokenizer.from(modelFolder: modelFolderURL)
+-        print("[Klein-VL] Tokenizer loaded")
++        FluxDebug.log("[Klein-VL] Tokenizer loaded")
+ 
+         // Create VL embedding extractor and generator
+         if let model = qwen3VLModel, let tokenizer = qwen3VLTokenizer {
+@@ -327,10 +325,10 @@ public final class FluxTextEncoders: @unchecked Sendable {
+             qwen3VLGenerator = Qwen3VLGenerator(model: model, tokenizer: tokenizer)
+             loadedKleinVariant = variant
+             isKleinVLMode = true
+-            print("[Klein-VL] VL extractor and generator created")
++            FluxDebug.log("[Klein-VL] VL extractor and generator created")
+         }
+ 
+-        print("[Klein-VL] Klein VL model loaded successfully for \(variant.displayName)")
++        FluxDebug.log("[Klein-VL] Klein VL model loaded successfully for \(variant.displayName)")
+     }
+ 
+     /// Load Qwen3-VL model for Klein VL embeddings with automatic download
+@@ -361,13 +359,13 @@ public final class FluxTextEncoders: @unchecked Sendable {
+             throw FluxEncoderError.invalidInput("Qwen3-VL model variant not found: \(modelVariant)")
+         }
+ 
+-        print("[Klein-VL] Loading variant: \(modelVariant), repoId: \(modelInfo.repoId)")
++        FluxDebug.log("[Klein-VL] Loading variant: \(modelVariant), repoId: \(modelInfo.repoId)")
+ 
+         // Download model (or get existing path)
+         let downloader = TextEncoderModelDownloader(hfToken: hfToken)
+         let modelPath = try await downloader.downloadQwen3VL(modelInfo, progress: progress)
+ 
+-        print("[Klein-VL] Model path resolved: \(modelPath.path)")
++        FluxDebug.log("[Klein-VL] Model path resolved")
+ 
+         // Load from downloaded path
+         try await loadKleinVLModel(variant: variant, from: modelPath.path)
+@@ -406,12 +404,12 @@ public final class FluxTextEncoders: @unchecked Sendable {
+     /// Load Qwen3.5 VLM from local path
+     @MainActor
+     public func loadQwen35VLM(from modelPath: String) async throws {
+-        print("[Qwen3.5] Loading VLM from \(modelPath)...")
++        FluxDebug.log("[Qwen3.5] Loading VLM...")
+ 
+         Memory.cacheLimit = 512 * 1024 * 1024
+         qwen35VLM = try await Qwen35VLM.load(from: modelPath)
+ 
+-        print("[Qwen3.5] VLM loaded successfully")
++        FluxDebug.log("[Qwen3.5] VLM loaded successfully")
+     }
+ 
+     /// Unload Qwen3.5 VLM
+@@ -746,8 +744,8 @@ public final class FluxTextEncoders: @unchecked Sendable {
+         let debug = ProcessInfo.processInfo.environment["VLM_DEBUG"] != nil
+ 
+         if debug {
+-            print("[Analyze] Starting with prompt: \(prompt)")
+-            if let sys = systemPrompt { print("[Analyze] System prompt: \(sys.prefix(80))...") }
++            print("[Analyze] Starting with prompt (\(prompt.count) characters)")
++            if let sys = systemPrompt { print("[Analyze] System prompt (\(sys.count) characters)") }
+             fflush(stdout)
+         }
+         logInferenceMemory("START inference")
+@@ -794,8 +792,6 @@ public final class FluxTextEncoders: @unchecked Sendable {
+ 
+         if debug {
+             print("[Analyze] Input tokens: \(inputTokens.count) total (\(numImageTokens) image tokens)")
+-            print("[Analyze] First 10 tokens: \(inputTokens.prefix(10))")
+-            print("[Analyze] Last 10 tokens: \(inputTokens.suffix(10))")
+             fflush(stdout)
+         }
+ 
+@@ -821,12 +817,6 @@ public final class FluxTextEncoders: @unchecked Sendable {
+             let logitsMin = MLX.min(lastLogits).item(Float.self)
+             let logitsMax = MLX.max(lastLogits).item(Float.self)
+             print("[Debug] Last position logits: mean=\(logitsMean), std=\(logitsStd), min=\(logitsMin), max=\(logitsMax)")
+-            // Check top predictions
+-            let sortedIndices = MLX.argSort(lastLogits)
+-            let vocabSize = lastLogits.shape[0]
+-            let topK = min(5, vocabSize)
+-            let topIndices = sortedIndices[(vocabSize - topK)...]
+-            print("[Debug] Top \(topK) token indices: \(topIndices.asArray(Int32.self))")
+             fflush(stdout)
+         }
+ 
+@@ -1104,7 +1094,7 @@ public final class FluxTextEncoders: @unchecked Sendable {
+ 
+         let debug = ProcessInfo.processInfo.environment["VLM_DEBUG"] != nil
+ 
+-        if debug { print("[FLUX I2I] Starting with prompt: \(prompt)"); fflush(stdout) }
++        if debug { print("[FLUX I2I] Starting with prompt (\(prompt.count) characters)"); fflush(stdout) }
+ 
+         // 1. Preprocess image with FLUX-specific max size (768² as per BFL reference)
+         // This limits the number of image tokens to a reasonable amount
+diff --git a/Sources/FluxTextEncoders/Loading/TextEncoderModelDownloader.swift b/Sources/FluxTextEncoders/Loading/TextEncoderModelDownloader.swift
+index 4bd0bfd..d92602d 100644
+--- a/Sources/FluxTextEncoders/Loading/TextEncoderModelDownloader.swift
++++ b/Sources/FluxTextEncoders/Loading/TextEncoderModelDownloader.swift
+@@ -206,15 +206,14 @@ public class TextEncoderModelDownloader {
+                 progress?(1.0, "Model already downloaded")
+                 return existingPath
+             } else {
+-                print("Warning: Incomplete download detected. Missing files: \(verification.missing)")
+-                print("Re-downloading...")
++                FluxDebug.log("Warning: Incomplete download detected. Missing files: \(verification.missing)")
++                FluxDebug.log("Re-downloading...")
+             }
+         }
+ 
+         progress?(0.0, "Starting download of \(model.name)...")
+-        print("\nDownloading \(model.name) from HuggingFace...")
+-        print("Repository: \(model.repoId)")
+-        print()
++        FluxDebug.log("\nDownloading \(model.name) from HuggingFace...")
++        FluxDebug.log("Repository: \(model.repoId)")
+ 
+         let modelUrl = try await Self.makeHubApi(token: hfToken).snapshot(
+             from: model.repoId,
+@@ -230,14 +229,14 @@ public class TextEncoderModelDownloader {
+ 
+         let verification = Self.verifyShardedModel(at: modelUrl)
+         if !verification.complete {
+-            print("\nWarning: Download may be incomplete. Missing files: \(verification.missing)")
++            FluxDebug.log("\nWarning: Download may be incomplete. Missing files: \(verification.missing)")
+         }
+ 
+         // Download tekken.json from original Mistral repo if not present
+         await ensureTekkenJson(at: modelUrl, progress: progress)
+ 
+         progress?(1.0, "Download complete!")
+-        print("\nDownload complete: \(modelUrl.path)")
++        FluxDebug.log("\nDownload complete")
+ 
+         return modelUrl
+     }
+@@ -257,7 +256,7 @@ public class TextEncoderModelDownloader {
+         }
+ 
+         progress?(0.9, "Downloading tekken.json tokenizer...")
+-        print("Downloading tekken.json from Mistral AI repository...")
++        FluxDebug.log("Downloading tekken.json from Mistral AI repository...")
+ 
+         let tekkenUrl = URL(string: "https://huggingface.co/mistralai/Mistral-Small-3.2-24B-Instruct-2506/resolve/main/tekken.json")!
+ 
+@@ -268,12 +267,12 @@ public class TextEncoderModelDownloader {
+                httpResponse.statusCode == 200,
+                data.count > 1000 {  // Sanity check - real file is ~19MB
+                 try data.write(to: tekkenPath)
+-                print("tekken.json downloaded successfully (\(data.count / 1_000_000)MB)")
++                FluxDebug.log("tekken.json downloaded successfully (\(data.count / 1_000_000)MB)")
+             } else {
+-                print("Warning: Failed to download tekken.json - response invalid")
++                FluxDebug.log("Warning: Failed to download tekken.json - response invalid")
+             }
+         } catch {
+-            print("Warning: Could not download tekken.json: \(error.localizedDescription)")
++            FluxDebug.log("Warning: Could not download tekken.json (\(type(of: error)))")
+         }
+     }
+ 
+@@ -306,15 +305,14 @@ public class TextEncoderModelDownloader {
+                 progress?(1.0, "Qwen3 model already downloaded")
+                 return existingPath
+             } else {
+-                print("Warning: Incomplete Qwen3 download detected. Missing files: \(verification.missing)")
+-                print("Re-downloading...")
++                FluxDebug.log("Warning: Incomplete Qwen3 download detected. Missing files: \(verification.missing)")
++                FluxDebug.log("Re-downloading...")
+             }
+         }
+ 
+         progress?(0.0, "Starting download of \(model.name)...")
+-        print("\nDownloading \(model.name) from HuggingFace...")
+-        print("Repository: \(model.repoId)")
+-        print()
++        FluxDebug.log("\nDownloading \(model.name) from HuggingFace...")
++        FluxDebug.log("Repository: \(model.repoId)")
+ 
+         let modelUrl = try await Self.makeHubApi(token: hfToken).snapshot(
+             from: model.repoId,
+@@ -330,11 +328,11 @@ public class TextEncoderModelDownloader {
+ 
+         let verification = Self.verifyShardedModel(at: modelUrl)
+         if !verification.complete {
+-            print("\nWarning: Qwen3 download may be incomplete. Missing files: \(verification.missing)")
++            FluxDebug.log("\nWarning: Qwen3 download may be incomplete. Missing files: \(verification.missing)")
+         }
+ 
+         progress?(1.0, "Download complete!")
+-        print("\nQwen3 download complete: \(modelUrl.path)")
++        FluxDebug.log("\nQwen3 download complete")
+ 
+         return modelUrl
+     }
+@@ -475,15 +473,14 @@ public class TextEncoderModelDownloader {
+                 progress?(1.0, "Qwen3-VL model already downloaded")
+                 return existingPath
+             } else {
+-                print("Warning: Incomplete Qwen3-VL download detected. Missing files: \(verification.missing)")
+-                print("Re-downloading...")
++                FluxDebug.log("Warning: Incomplete Qwen3-VL download detected. Missing files: \(verification.missing)")
++                FluxDebug.log("Re-downloading...")
+             }
+         }
+ 
+         progress?(0.0, "Starting download of \(model.name)...")
+-        print("\nDownloading \(model.name) from HuggingFace...")
+-        print("Repository: \(model.repoId)")
+-        print()
++        FluxDebug.log("\nDownloading \(model.name) from HuggingFace...")
++        FluxDebug.log("Repository: \(model.repoId)")
+ 
+         let modelUrl = try await Self.makeHubApi(token: hfToken).snapshot(
+             from: model.repoId,
+@@ -498,7 +495,7 @@ public class TextEncoderModelDownloader {
+         }
+ 
+         progress?(1.0, "Download complete!")
+-        print("Qwen3-VL model available at: \(modelUrl.path)")
++        FluxDebug.log("Qwen3-VL model available")
+ 
+         return modelUrl
+     }
+@@ -601,8 +598,8 @@ public class TextEncoderModelDownloader {
+         }
+ 
+         progress?(0.0, "Starting download of \(model.name)...")
+-        print("\nDownloading \(model.name) from HuggingFace...")
+-        print("Repository: \(model.repoId)")
++        FluxDebug.log("\nDownloading \(model.name) from HuggingFace...")
++        FluxDebug.log("Repository: \(model.repoId)")
+ 
+         let modelUrl = try await Self.makeHubApi(token: hfToken).snapshot(
+             from: model.repoId,
+@@ -614,7 +611,7 @@ public class TextEncoderModelDownloader {
+         }
+ 
+         progress?(1.0, "Download complete!")
+-        print("Qwen3.5 model available at: \(modelUrl.path)")
++        FluxDebug.log("Qwen3.5 model available")
+         return modelUrl
+     }
+ 
+@@ -673,7 +670,7 @@ public class TextEncoderModelDownloader {
+         progress: TextEncoderDownloadProgressCallback? = nil
+     ) async throws -> URL {
+         progress?(0.0, "Starting download...")
+-        print("\nDownloading from HuggingFace: \(repoId)")
++        FluxDebug.log("\nDownloading from HuggingFace: \(repoId)")
+ 
+         let modelUrl = try await Self.makeHubApi(token: hfToken).snapshot(
+             from: repoId,
+@@ -681,7 +678,7 @@ public class TextEncoderModelDownloader {
+         )
+ 
+         progress?(1.0, "Download complete!")
+-        print("Model available at: \(modelUrl.path)")
++        FluxDebug.log("Model available")
+ 
+         return modelUrl
+     }
+diff --git a/Sources/FluxTextEncoders/Model/Qwen35/Qwen35VLM.swift b/Sources/FluxTextEncoders/Model/Qwen35/Qwen35VLM.swift
+index 9073b45..4af9d3e 100644
+--- a/Sources/FluxTextEncoders/Model/Qwen35/Qwen35VLM.swift
++++ b/Sources/FluxTextEncoders/Model/Qwen35/Qwen35VLM.swift
+@@ -305,9 +305,9 @@ extension Qwen35VLM {
+                 ?? remapped.removeValue(forKey: "pos_embed.weight")
+             if let posEmbed = posEmbed {
+                 visionEncoder.posEmbedStorage = posEmbed
+-                print("[Qwen3.5-Vision] Set pos_embed: \(posEmbed.shape)")
++                FluxDebug.log("[Qwen3.5-Vision] Set pos_embed: \(posEmbed.shape)")
+             } else {
+-                print("[Qwen3.5-Vision] WARNING: pos_embed not found!")
++                FluxDebug.log("[Qwen3.5-Vision] WARNING: pos_embed not found!")
+             }
+ 
+             // Handle class_token if present
+@@ -316,15 +316,15 @@ extension Qwen35VLM {
+             // patch_embed.proj is now a native Conv3d — weights [1024, 2, 16, 16, 3] load directly
+             // No reshape needed
+ 
+-            print("[Qwen3.5-Vision] Remapped \(remapped.count) weight keys, sample: \(remapped.keys.sorted().prefix(5))")
++            FluxDebug.log("[Qwen3.5-Vision] Remapped \(remapped.count) weight keys, sample: \(remapped.keys.sorted().prefix(5))")
+             let visionParams = ModuleParameters.unflattened(remapped)
+             do {
+                 try visionEncoder.update(parameters: visionParams, verify: .noUnusedKeys)
+-                print("[Qwen3.5-Vision] Weights applied successfully (strict)")
++                FluxDebug.log("[Qwen3.5-Vision] Weights applied successfully (strict)")
+             } catch {
+-                print("[Qwen3.5-Vision] Warning: \(error)")
++                FluxDebug.log("[Qwen3.5-Vision] Warning: \(error)")
+                 try visionEncoder.update(parameters: visionParams, verify: .none)
+-                print("[Qwen3.5-Vision] Weights applied (relaxed)")
++                FluxDebug.log("[Qwen3.5-Vision] Weights applied (relaxed)")
+             }
+             eval(visionEncoder)
+         }
+diff --git a/Sources/FluxTextEncoders/Model/Qwen35/Qwen35VisionEncoder.swift b/Sources/FluxTextEncoders/Model/Qwen35/Qwen35VisionEncoder.swift
+index 2185e31..9dfc76a 100644
+--- a/Sources/FluxTextEncoders/Model/Qwen35/Qwen35VisionEncoder.swift
++++ b/Sources/FluxTextEncoders/Model/Qwen35/Qwen35VisionEncoder.swift
+@@ -276,24 +276,30 @@ public class Qwen35VisionEncoder: Module {
+         // 2. Add interpolated 2D position embeddings (also in merge order)
+         let posEmb = interpolatePositionEmbeddings(gridH: gridH, gridW: gridW)
+         eval(posEmb)
+-        print("[Swift-ViT] posEmb: \(posEmb.shape), mean=\(MLX.mean(posEmb).item(Float.self)), norm=\(MLX.sqrt(MLX.mean(posEmb*posEmb)).item(Float.self))")
+-        print("[Swift-ViT] posEmb first5: \(posEmb.reshaped([-1])[0..<5].asArray(Float.self))")
++        if FluxDebug.isEnabled {
++            FluxDebug.log("[Swift-ViT] posEmb: \(posEmb.shape), mean=\(MLX.mean(posEmb).item(Float.self)), norm=\(MLX.sqrt(MLX.mean(posEmb*posEmb)).item(Float.self))")
++            FluxDebug.log("[Swift-ViT] posEmb first5: \(posEmb.reshaped([-1])[0..<5].asArray(Float.self))")
++        }
+         hidden = hidden + posEmb.reshaped([1, -1, config.hiddenSize])
+ 
+         // 3. Rotary 2D position embeddings (in merge order)
+         let rotaryEmb = compute2DRotaryEmb(gridH: gridH, gridW: gridW, mergeSize: mergeSize)
+         eval(rotaryEmb)
+-        print("[Swift-ViT] rotary: \(rotaryEmb.shape), mean=\(MLX.mean(rotaryEmb).item(Float.self))")
+-        print("[Swift-ViT] rotary patch[0] first8: \(rotaryEmb[0][0..<8].asArray(Float.self))")
+-        print("[Swift-ViT] rotary patch[1] full: \(rotaryEmb[1].asArray(Float.self))")
+-        print("[Swift-ViT] rotary patch[2] first8: \(rotaryEmb[2][0..<8].asArray(Float.self))")
++        if FluxDebug.isEnabled {
++            FluxDebug.log("[Swift-ViT] rotary: \(rotaryEmb.shape), mean=\(MLX.mean(rotaryEmb).item(Float.self))")
++            FluxDebug.log("[Swift-ViT] rotary patch[0] first8: \(rotaryEmb[0][0..<8].asArray(Float.self))")
++            FluxDebug.log("[Swift-ViT] rotary patch[1] full: \(rotaryEmb[1].asArray(Float.self))")
++            FluxDebug.log("[Swift-ViT] rotary patch[2] first8: \(rotaryEmb[2][0..<8].asArray(Float.self))")
++        }
+ 
+         // 4. Transformer blocks
+         for (i, block) in blocks.enumerated() {
+             hidden = block(hidden, rotaryPosEmb: rotaryEmb)
+             if i == 0 {
+                 eval(hidden)
+-                print("[Swift-ViT] after block 0: mean=\(MLX.mean(hidden).item(Float.self)), norm=\(MLX.sqrt(MLX.mean(hidden*hidden)).item(Float.self))")
++                if FluxDebug.isEnabled {
++                    FluxDebug.log("[Swift-ViT] after block 0: mean=\(MLX.mean(hidden).item(Float.self)), norm=\(MLX.sqrt(MLX.mean(hidden*hidden)).item(Float.self))")
++                }
+             }
+         }
+ 
+diff --git a/Sources/FluxTextEncoders/Vision/MistralVLM.swift b/Sources/FluxTextEncoders/Vision/MistralVLM.swift
+index 4555ccb..316880c 100644
+--- a/Sources/FluxTextEncoders/Vision/MistralVLM.swift
++++ b/Sources/FluxTextEncoders/Vision/MistralVLM.swift
+@@ -260,7 +260,6 @@ public class MistralVLM: Module {
+         if vlmDebug {
+             let seqLen = inputIds.shape[1]
+             print("[Debug] Input IDs shape: \(inputIds.shape)")
+-            print("[Debug] First 5 tokens: \(inputIds[0, 0..<min(5, seqLen)].asArray(Int32.self))")
+ 
+             // Check embedding for token at position 0 (should be BOS)
+             let firstTokenEmbed = textEmbeddings[0, 0, 0...]

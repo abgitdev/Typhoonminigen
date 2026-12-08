@@ -1,0 +1,42 @@
+diff --git a/Sources/Flux2Core/VAE/ResnetBlock.swift b/Sources/Flux2Core/VAE/ResnetBlock.swift
+--- a/Sources/Flux2Core/VAE/ResnetBlock.swift
++++ b/Sources/Flux2Core/VAE/ResnetBlock.swift
+@@ -189,8 +189,10 @@
+ /// Downsample block for VAE encoder
+ public class Downsample2D: Module, @unchecked Sendable {
+     let conv: Conv2d
++    let padding: Int
+
+     public init(channels: Int, useConv: Bool = true, padding: Int = 1) {
++        self.padding = padding
+         if useConv {
+             self.conv = Conv2d(
+                 inputChannels: channels,
+@@ -212,7 +214,14 @@
+     }
+
+     public func callAsFunction(_ x: MLXArray) -> MLXArray {
+-        conv(x)
++        // Diffusers VAE downsampling uses padding=0 with one zero on the
++        // bottom/right only. Symmetric padding shifts each stride-2 stage:
++        // after three stages references are displaced by seven source pixels,
++        // which the decoder exposes as top/left frame strips.
++        let input = padding == 0
++            ? padded(x, widths: [IntOrPair(0), IntOrPair((0, 1)), IntOrPair((0, 1)), IntOrPair(0)])
++            : x
++        return conv(input)
+     }
+ }
+
+diff --git a/Sources/Flux2Core/VAE/VAEEncoder.swift b/Sources/Flux2Core/VAE/VAEEncoder.swift
+--- a/Sources/Flux2Core/VAE/VAEEncoder.swift
++++ b/Sources/Flux2Core/VAE/VAEEncoder.swift
+@@ -54,7 +54,7 @@
+             // Downsample except for last block
+             let downsample: Downsample2D?
+             if i < blockOutChannels.count - 1 {
+-                downsample = Downsample2D(channels: outChannels)
++                downsample = Downsample2D(channels: outChannels, padding: 0)
+             } else {
+                 downsample = nil
+             }

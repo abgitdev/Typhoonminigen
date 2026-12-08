@@ -23,11 +23,12 @@ enum ImageSaver {
     /// `parameters` (the A1111 recipe text) is embedded as a PNG tEXt chunk when given —
     /// gallery images carry their recipe; thumbnails and other internal PNGs pass nil.
     @discardableResult
-    static func savePNG(_ image: CGImage, into dir: URL, name: String? = nil,
+    static func savePNG(_ image: CGImage, into dir: URL, name: String,
                         parameters: String? = nil) throws -> URL {
+        let operation = try AppOperationGate.shared.beginOperation()
+        defer { operation.finish() }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let fileName = name ?? "flux_\(Int(Date().timeIntervalSince1970)).png"
-        let url = dir.appendingPathComponent(fileName)
+        let url = try StoredPath.child(name, in: dir)
         var data = try pngData(image)
         if let parameters {
             data = PNGMetadata.embed(parameters: parameters, into: data)

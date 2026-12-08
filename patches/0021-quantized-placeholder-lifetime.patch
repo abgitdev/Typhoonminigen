@@ -1,0 +1,74 @@
+diff --git a/Sources/FluxTextEncoders/Model/MistralModel.swift b/Sources/FluxTextEncoders/Model/MistralModel.swift
+index 0080ddf..12b2411 100644
+--- a/Sources/FluxTextEncoders/Model/MistralModel.swift
++++ b/Sources/FluxTextEncoders/Model/MistralModel.swift
+@@ -312,6 +312,8 @@ extension MistralForCausalLM {
+         }
+ 
+         // Apply weights to model
++        let previousParameters = retainedParameterContexts(model)
++        defer { withExtendedLifetime(previousParameters) {} }
+         try model.loadWeights(allWeights)
+ 
+         FluxDebug.log("Model loaded successfully with \(allWeights.count) tensors")
+diff --git a/Sources/FluxTextEncoders/Model/Qwen3/Qwen3Model.swift b/Sources/FluxTextEncoders/Model/Qwen3/Qwen3Model.swift
+index 5b0a3f2..e6d58b6 100644
+--- a/Sources/FluxTextEncoders/Model/Qwen3/Qwen3Model.swift
++++ b/Sources/FluxTextEncoders/Model/Qwen3/Qwen3Model.swift
+@@ -360,6 +360,8 @@ extension Qwen3ForCausalLM {
+         let allWeights = try loadWeightArrays(from: modelPath, safetensorFiles: safetensorFiles)
+ 
+         // Apply weights to model
++        let previousParameters = retainedParameterContexts(model)
++        defer { withExtendedLifetime(previousParameters) {} }
+         try model.loadWeights(allWeights)
+ 
+         // Enable weight tying if tie_word_embeddings is true and no lm_head weights exist
+diff --git a/Sources/FluxTextEncoders/Model/Qwen35/Qwen35Model.swift b/Sources/FluxTextEncoders/Model/Qwen35/Qwen35Model.swift
+index e6d8be6..4b37514 100644
+--- a/Sources/FluxTextEncoders/Model/Qwen35/Qwen35Model.swift
++++ b/Sources/FluxTextEncoders/Model/Qwen35/Qwen35Model.swift
+@@ -265,6 +265,8 @@ extension Qwen35ForConditionalGeneration {
+         FluxDebug.log("Qwen3.5: loaded \(allWeights.count) language tensors, skipped \(skippedKeys) vision tensors")
+ 
+         // Apply weights
++        let previousParameters = retainedParameterContexts(model)
++        defer { withExtendedLifetime(previousParameters) {} }
+         let parameters = ModuleParameters.unflattened(allWeights)
+         do {
+             try model.update(parameters: parameters, verify: .noUnusedKeys)
+diff --git a/Sources/FluxTextEncoders/Model/Qwen3VL/Qwen3VLModel.swift b/Sources/FluxTextEncoders/Model/Qwen3VL/Qwen3VLModel.swift
+index c90e473..81a2a83 100644
+--- a/Sources/FluxTextEncoders/Model/Qwen3VL/Qwen3VLModel.swift
++++ b/Sources/FluxTextEncoders/Model/Qwen3VL/Qwen3VLModel.swift
+@@ -353,6 +353,8 @@ extension Qwen3VLForCausalLM {
+         FluxDebug.log("Qwen3-VL: loaded \(allWeights.count) language model tensors, skipped \(skippedKeys) vision tensors")
+ 
+         // Apply weights
++        let previousParameters = retainedParameterContexts(model)
++        defer { withExtendedLifetime(previousParameters) {} }
+         try model.loadWeights(allWeights)
+ 
+         // Enable weight tying if applicable
+diff --git a/Sources/FluxTextEncoders/Utils/ParameterContextLifetime.swift b/Sources/FluxTextEncoders/Utils/ParameterContextLifetime.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/FluxTextEncoders/Utils/ParameterContextLifetime.swift
+@@ -0,0 +1,17 @@
++import MLX
++import MLXNN
++
++/// MLX 0.30.6's C++ array assignment replaces its shared descriptor without
++/// running array::~array, where unevaluated multi-output sibling cycles are
++/// broken. Quantized placeholder parameters have exactly those sibling graphs.
++/// Keep independent C-array contexts alive while Module.update overwrites the
++/// originals, so their final release follows the destructor path. Merely keeping
++/// parameters() alive is insufficient: those Swift MLXArray objects are mutated
++/// in place. This copies handles only; it never evaluates discarded weights.
++func retainedParameterContexts(_ model: Module) -> [MLXArray] {
++    model.parameters().flattened().map { _, parameter in
++        let retained = MLXArray(0)
++        retained._updateInternal(parameter)
++        return retained
++    }
++}

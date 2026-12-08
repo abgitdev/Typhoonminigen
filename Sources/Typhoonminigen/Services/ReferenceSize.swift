@@ -4,25 +4,24 @@ import Foundation
 ///
 /// Keeps the reference's aspect ratio but normalizes the OUTPUT to Klein's native training
 /// area (~1024² ≈ 1.05 MP): beyond ~1 MP the 4-step distilled model starts producing
-/// anatomy mutations (extra fingers, warped limbs — user-observed at 1536×1040), and below
-/// it detail is wasted. Sides stay within 512–1536 and round to /32 (the engine builds its
-/// output CGImage with a 24-bit width×3 row stride that CoreGraphics 32-aligns — a width that
-/// isn't /32 makes every scanline read off-by-N → a clean horizontal tear, e.g. 720×1280).
-/// Pure function so the audit harness can test it. The engine must never receive raw photo
+/// anatomy mutations (extra fingers, warped limbs — observed at 1536×1040), and below
+/// it detail is wasted. Reference-derived formats stay within 512–1536 on the existing /32
+/// preset grid. Manually entered generation dimensions use the engine's /16 latent grid.
+/// Pure functions so checks can test them in isolation. The engine must never receive raw photo
 /// dimensions: output latents scale quadratically and the engine's own size guard is dead
 /// code — a native 12 MP iPhone photo would swap-freeze a 32 GB Mac.
 enum ReferenceSize {
     static let minSide = 512
     static let maxSide = 1536
     static let targetArea = 1024 * 1024   // Klein's quality sweet spot
-    /// Generation sides MUST be multiples of this. The engine's VAE→CGImage uses a 24-bit
-    /// (width×3) row stride that CoreGraphics aligns to 32 bytes; a /16-but-not-/32 width (720)
-    /// makes each scanline read off-by-16 → a horizontal tear. /32 width keeps width×3 aligned
-    /// (3 is coprime to 32). Snapping BOTH dims to /32 is the simple blanket guarantee.
-    static let grain = 32
+    /// Flux2Core LatentUtils.validateDimensions: VAE downsampling (8) × patch size (2).
+    /// RGB display stride is handled separately by FluxEngine.displayNormalized (RGBA).
+    static let grain = 16
+    /// Preserve existing aspect/reference formats and the separately bounded local-edit grid.
+    static let presetGrain = 32
 
     /// RAM-based generation-AREA cap, shared by the VM clamp and the engine's hard floor
-    /// (FluxEngine). Two hand-copied (threshold, cap) pairs once risked silent divergence:
+    /// (FluxEngine), so the two cannot silently diverge:
     /// on <16 GB the GPU aborts (mlx check_error → SIGABRT) above ~0.8 MP; everyone else
     /// is bounded by Klein's 1536² maximum.
     static let lowRAMThresholdGB = 16
@@ -32,14 +31,55 @@ enum ReferenceSize {
         gb < lowRAMThresholdGB ? lowRAMMaxArea : standardMaxArea
     }
 
-    /// Round to the nearest /32, clamped to [minSide, maxSide]. For hand/restored values.
-    static func snap(_ v: Int) -> Int {
-        min(maxSide, max(minSide, Int((Double(v) / Double(grain)).rounded()) * grain))
+    /// Round to the nearest grid point (ties upward), clamped to [minSide, maxSide].
+    static func snap(_ v: Int, grain: Int = ReferenceSize.grain) -> Int {
+        let bounded = min(maxSide, max(minSide, v))
+        return ((bounded + grain / 2) / grain) * grain
     }
 
-    /// Floor to /32, clamped — for the RAM-area cap, which must stay ≤ the cap (never round up).
-    static func snapDown(_ v: Int) -> Int {
-        min(maxSide, max(minSide, (v / grain) * grain))
+    /// Floor to the grid — area caps must never round upward.
+    static func snapDown(_ v: Int, grain: Int = ReferenceSize.grain) -> Int {
+        let bounded = min(maxSide, max(minSide, v))
+        return (bounded / grain) * grain
+    }
+
+    static func isValidSide(_ value: Int) -> Bool {
+        (minSide...maxSide).contains(value) && value.isMultiple(of: grain)
+    }
+
+    /// Commit the entire integer text, never salvage digits from malformed input.
+    /// Saturating accumulation lets arbitrarily large integers clamp without overflowing.
+    static func committed(_ text: String, previous: Int, grain: Int = ReferenceSize.grain) -> Int {
+        var digits = text.trimmingCharacters(in: .whitespacesAndNewlines)[...]
+        var negative = false
+        if digits.first == "-" || digits.first == "+" {
+            negative = digits.removeFirst() == "-"
+        }
+        guard !digits.isEmpty else { return snap(previous, grain: grain) }
+        var magnitude = 0
+        for character in digits {
+            guard let digit = character.wholeNumberValue, (0...9).contains(digit) else { return snap(previous, grain: grain) }
+            magnitude = min(maxSide + 1, magnitude * 10 + digit)
+        }
+        return snap(negative ? -magnitude : magnitude, grain: grain)
+    }
+
+    /// Shared form/request/engine cap. Also respects the minimum side at extreme aspects.
+    static func capped(width: Int, height: Int, maxArea: Int,
+                       grain: Int = ReferenceSize.grain) -> (width: Int, height: Int) {
+        var w = snap(width, grain: grain), h = snap(height, grain: grain)
+        let limit = max(minSide * minSide, maxArea)
+        if w * h > limit {
+            let scale = (Double(limit) / Double(w * h)).squareRoot()
+            w = snapDown(Int(Double(w) * scale), grain: grain)
+            h = snapDown(Int(Double(h) * scale), grain: grain)
+            while w * h > limit {
+                if w >= h && w > minSide { w -= grain }
+                else if h > minSide { h -= grain }
+                else { break }
+            }
+        }
+        return (w, h)
     }
 
     /// nil only for degenerate (non-positive) input.
@@ -59,8 +99,8 @@ enum ReferenceSize {
         let up = max(1.0, Double(minSide) / min(w, h))
         w = min(Double(maxSide), w * up)
         h = min(Double(maxSide), h * up)
-        let rw = snap(Int(w.rounded()))
-        let rh = snap(Int(h.rounded()))
+        let rw = snap(Int(w.rounded()), grain: presetGrain)
+        let rh = snap(Int(h.rounded()), grain: presetGrain)
         return (rw, rh)
     }
 }

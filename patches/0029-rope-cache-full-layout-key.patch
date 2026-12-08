@@ -1,0 +1,85 @@
+diff --git a/Sources/Flux2Core/Transformer/Flux2RoPE.swift b/Sources/Flux2Core/Transformer/Flux2RoPE.swift
+index bfbe63d..78f73fd 100644
+--- a/Sources/Flux2Core/Transformer/Flux2RoPE.swift
++++ b/Sources/Flux2Core/Transformer/Flux2RoPE.swift
+@@ -13,6 +13,12 @@ private struct RoPECacheEntry {
+     var lastAccess: UInt64
+ }
+ 
++/// Complete position-id layout: two layouts share rotary tables only if every id matches.
++private struct RoPECacheKey: Hashable {
++    let shape: [Int]
++    let ids: [Int32]
++}
++
+ /// 4D Rotary Position Embedding for Flux.2
+ ///
+ /// Flux.2 uses a 4D RoPE with axes_dims = [32, 32, 32, 32] for a total of 128 dims.
+@@ -28,7 +34,7 @@ public class Flux2RoPE: Module, @unchecked Sendable {
+     private let cacheMaxSize: Int
+ 
+     /// Cache for computed embeddings, keyed by shape hash
+-    private var cache: [String: RoPECacheEntry] = [:]
++    private var cache: [RoPECacheKey: RoPECacheEntry] = [:]
+     private var accessCounter: UInt64 = 0
+     private let lock = NSLock()
+ 
+@@ -60,23 +66,18 @@ public class Flux2RoPE: Module, @unchecked Sendable {
+         return freqs
+     }
+ 
+-    /// Generate cache key from position IDs shape AND grid extents
++    /// Generate cache key from the complete position-id contents
+     ///
+-    /// LOCAL PATCH (Typhoonminigen, 2026-07-03): the sequence length alone does NOT uniquely
+-    /// identify the embeddings — transposed image sizes (e.g. 1312×736 vs 736×1312, with text
+-    /// always right-padded to a fixed 512 tokens) produce the SAME combined length but
+-    /// DIFFERENT (H, W) position grids. A length-only key then returns the OTHER orientation's
+-    /// rotary tables and the render collapses into repeated bands (reproduced: portrait after
+-    /// landscape or vice versa within one loaded transformer). Include the last token's
+-    /// (T, H, W, L) coordinates in the key — the final row of the combined ids is the image's
+-    /// (or last reference's) bottom-right patch, which disambiguates the grid.
+-    private func cacheKey(for ids: MLXArray) -> String {
+-        let seqLen = ids.shape[0]
+-        let last = ids[seqLen - 1]                 // [4] — (T, H, W, L) of the final token
+-        let t = last[0].item(Int32.self)
+-        let h = last[1].item(Int32.self)
+-        let w = last[2].item(Int32.self)
+-        return "rope_\(seqLen)_\(t)_\(h)x\(w)"
++    /// LOCAL PATCH (Typhoonminigen): the sequence length alone does NOT uniquely identify the
++    /// embeddings — transposed image sizes (e.g. 1312×736 vs 736×1312, with text always
++    /// right-padded to a fixed 512 tokens) produce the SAME combined length but DIFFERENT
++    /// (H, W) position grids, and a stale table collapses the render into repeated bands.
++    /// Keying on the last token is not enough either: with image-to-image references the
++    /// last token belongs to the last reference, whose size is independent of the output, so
++    /// 1312×736 and 736×1312 with the same reference agree on length and last token. Key on
++    /// every id instead (a few tens of KB, copied once per transformer call).
++    private func cacheKey(for ids: MLXArray) -> RoPECacheKey {
++        RoPECacheKey(shape: ids.shape, ids: ids.asArray(Int32.self))
+     }
+ 
+     /// Generate rotary embeddings for position IDs
+@@ -92,12 +93,12 @@ public class Flux2RoPE: Module, @unchecked Sendable {
+             entry.lastAccess = accessCounter
+             cache[key] = entry
+             lock.unlock()
+-            Flux2Debug.verbose("RoPE cache hit for \(key)")
++            Flux2Debug.verbose("RoPE cache hit for \(key.shape)")
+             return (cos: entry.cos, sin: entry.sin)
+         }
+         lock.unlock()
+ 
+-        Flux2Debug.verbose("RoPE cache miss for \(key), computing...")
++        Flux2Debug.verbose("RoPE cache miss for \(key.shape), computing...")
+ 
+         // Compute embeddings
+         let (cosEmb, sinEmb) = computeEmbeddings(for: ids)
+@@ -110,7 +111,7 @@ public class Flux2RoPE: Module, @unchecked Sendable {
+         if cache.count >= cacheMaxSize {
+             if let lruKey = cache.min(by: { $0.value.lastAccess < $1.value.lastAccess })?.key {
+                 cache.removeValue(forKey: lruKey)
+-                Flux2Debug.verbose("RoPE cache evicted \(lruKey)")
++                Flux2Debug.verbose("RoPE cache evicted \(lruKey.shape)")
+             }
+         }
+ 

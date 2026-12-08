@@ -2,10 +2,10 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
-/// The workshop atelier — Chunk 3. Edit a reusable training concept: identity (name, trigger,
+/// The workshop editor. Edit a reusable training concept: identity (name, trigger,
 /// concept type, description), the image dataset (import / drag-drop / per-image captions / batch
-/// auto-caption via the local Qwen3.5-VLM), and a live readiness gate that flips to "Ready to
-/// launch a session" once every requirement is met. Forging a session (params) is the next chunk.
+/// auto-caption via the local Qwen3.5-VLM), and a live readiness gate that enables "New training"
+/// (the forge sheet) once every requirement is met.
 struct WorkshopEditorView: View {
     @Bindable var vm: TrainingViewModel
     let workshopID: UUID
@@ -23,7 +23,7 @@ struct WorkshopEditorView: View {
     @State private var dropTargeted = false
     @State private var forgeWorkshop: Workshop?   // non-nil → the forge sheet is up
 
-    // Caption tooling drafts (feature: bulk find & replace / append / prepend + instruction editor).
+    // Caption tooling drafts (bulk find & replace / append / prepend + instruction editor).
     @State private var showInstruction = false
     @State private var showCaptionTools = false
     @State private var findText = ""
@@ -59,10 +59,12 @@ struct WorkshopEditorView: View {
             .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Color.fxBg)
+        .fxPageBackground()
         .onAppear(perform: seedIfNeeded)
         .onDisappear(perform: commitIdentity)   // final save if the user left within the debounce window
-        .sheet(isPresented: $showCaption) {
+        .imageWorkspaceWindow(item: Binding(get: { showCaption ? RunRef(id: workshopID) : nil },
+                                            set: { showCaption = $0 != nil }),
+                              title: L10n.tr("Caption"), autosaveName: "captionEditor.windowFrame") { _ in
             CaptionEditorView(vm: vm, workshopID: workshopID, index: $captionIndex,
                               onClose: { showCaption = false })
         }
@@ -86,24 +88,24 @@ struct WorkshopEditorView: View {
     private var headerBar: some View {
         HStack(spacing: 12) {
             Button { commitIdentity(); vm.closeEditor() } label: {
-                HStack(spacing: 6) { Image(systemName: "chevron.left"); Text("Workshops") }
+                HStack(spacing: 6) { Image(systemName: "chevron.left"); Text(L10n.tr("Workshops")) }
             }
             .buttonStyle(FxGhostButtonStyle(height: 30, accentText: true))
             Spacer()
             Button { openForge() } label: {
-                HStack(spacing: 6) { Image(systemName: "hammer"); Text("New training") }
+                HStack(spacing: 6) { Image(systemName: "hammer"); Text(L10n.tr("New training")) }
             }
             .buttonStyle(FxPrimaryButtonStyle(height: 30))
             .disabled(!isReady)
             .opacity(isReady ? 1 : 0.5)
-            .help(isReady ? "Forge a training from this workshop"
-                          : "Complete the workshop first — see the checklist above")
+            .help(isReady ? L10n.tr("Forge a training from this workshop")
+                          : L10n.tr("Complete the workshop first — see the checklist above"))
         }
     }
 
     private var titleRow: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            SectionTitle(text: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled workshop" : name)
+            SectionTitle(text: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? L10n.tr("Untitled workshop") : name)
             Text(conceptType.label.uppercased())
                 .font(.fxMono(10)).tracking(0.5).foregroundStyle(Color.fxAccent)
             Spacer()
@@ -118,11 +120,11 @@ struct WorkshopEditorView: View {
                 .font(.system(size: 15))
                 .foregroundStyle(isReady ? Color.fxOk : Color.fxAccent)
             VStack(alignment: .leading, spacing: isReady ? 2 : 6) {
-                Text(isReady ? "Ready to start a training" : "Workshop incomplete")
+                Text(isReady ? L10n.tr("Ready to start a training") : L10n.tr("Workshop incomplete"))
                     .font(.fx(13, weight: .semibold))
                     .foregroundStyle(isReady ? Color.fxOk : Color.fxText)
                 if isReady {
-                    Text("This workshop meets every requirement to train a LoRA.")
+                    Text(L10n.tr("This workshop meets every requirement to train a LoRA."))
                         .font(.fx(11)).foregroundStyle(Color.fxText3)
                 } else {
                     VStack(alignment: .leading, spacing: 3) {
@@ -144,17 +146,17 @@ struct WorkshopEditorView: View {
 
     private var identityCard: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Concept").font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxText2)
+            Text(L10n.tr("Concept")).font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxText2)
 
-            field(label: "Workshop name") {
-                TextField("Workshop name", text: $name)
+            field(label: L10n.tr("Workshop name")) {
+                TextField(L10n.tr("Workshop name"), text: $name)
                     .textFieldStyle(.plain).font(.fx(13)).foregroundStyle(Color.fxText)
                     .padding(.vertical, 8).padding(.horizontal, 12).fxInsetField()
                     .onChange(of: name) { _, _ in scheduleSave() }
             }
 
-            field(label: "Trigger word") {
-                TextField("ex: sks, ohwx, zwx…", text: $trigger)
+            field(label: L10n.tr("Trigger word")) {
+                TextField(L10n.tr("ex: sks, ohwx, zwx…"), text: $trigger)
                     .textFieldStyle(.plain).font(.fxMono(13)).foregroundStyle(Color.fxText)
                     .padding(.vertical, 8).padding(.horizontal, 12).fxInsetField()
                     .onChange(of: trigger) { _, _ in scheduleSave() }
@@ -162,7 +164,7 @@ struct WorkshopEditorView: View {
             }
 
             VStack(alignment: .leading, spacing: 7) {
-                Text("Concept type").fxLabel()
+                Text(L10n.tr("Concept type")).fxLabel()
                 FxFlowLayout(spacing: 8, lineSpacing: 8) {
                     ForEach(ConceptType.allCases) { ct in typeChip(ct) }
                 }
@@ -170,7 +172,7 @@ struct WorkshopEditorView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("Concept description").fxLabel()
+                    Text(L10n.tr("Concept description")).fxLabel()
                     Spacer()
                     Text("\(descLen)/\(Gate.minDescription)+")
                         .font(.fxMono(10))
@@ -178,8 +180,8 @@ struct WorkshopEditorView: View {
                 }
                 descriptionEditor
                 Text(descLen < Gate.minDescription
-                     ? "\(Gate.minDescription - descLen) more character(s) needed."
-                     : "Describe the subject, style and context — it guides captioning and the recommended settings.")
+                     ? L10n.tr("\(Gate.minDescription - descLen) more character(s) needed.")
+                     : L10n.tr("Describe the subject, style and context — it guides captioning and the recommended settings."))
                     .font(.fx(11)).foregroundStyle(Color.fxText3)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -191,9 +193,9 @@ struct WorkshopEditorView: View {
     private var triggerHint: some View {
         let t = trimmedTrigger
         let (text, color): (String, Color) =
-            t.isEmpty ? ("Required — a single word, no spaces, that activates your LoRA.", Color.fxText3)
-            : triggerHasSpace ? ("The trigger word must not contain spaces.", Color.fxDanger)
-            : ("“\(t)” will activate your LoRA. It's added to every caption automatically at train time.", Color.fxText3)
+            t.isEmpty ? (L10n.tr("Required — a single word, no spaces, that activates your LoRA."), Color.fxText3)
+            : triggerHasSpace ? (L10n.tr("The trigger word must not contain spaces."), Color.fxDanger)
+            : (L10n.tr("“\(t)” will activate your LoRA. It's added to every caption automatically at train time."), Color.fxText3)
         return Text(text).font(.fx(11)).foregroundStyle(color)
             .fixedSize(horizontal: false, vertical: true)
     }
@@ -215,7 +217,7 @@ struct WorkshopEditorView: View {
     private var descriptionEditor: some View {
         ZStack(alignment: .topLeading) {
             if conceptDescription.isEmpty {
-                Text("Describe what you're training (subject, style, context)…")
+                Text(L10n.tr("Describe what you're training (subject, style, context)…"))
                     .font(.fx(12)).foregroundStyle(Color.fxText3.opacity(0.8))
                     .padding(.horizontal, 10).padding(.vertical, 8).allowsHitTesting(false)
             }
@@ -234,7 +236,7 @@ struct WorkshopEditorView: View {
     private var galleryCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                Text("Images").font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxText2)
+                Text(L10n.tr("Images")).font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxText2)
                 countStatusPill
                 Spacer()
                 importMenu
@@ -260,7 +262,7 @@ struct WorkshopEditorView: View {
                         )
                     }
                 }
-                Text("Drop more images anywhere here, or use Import. A sibling .txt caption file next to an image is picked up automatically.")
+                Text(L10n.tr("Drop more images anywhere here, or use Import. A sibling .txt caption file next to an image is picked up automatically."))
                     .font(.fx(11)).foregroundStyle(Color.fxText3)
             } else {
                 dropZone
@@ -278,9 +280,9 @@ struct WorkshopEditorView: View {
     private var countStatusPill: some View {
         let n = imageCount
         let (text, tone): (String, FxTone) =
-            n < Gate.minImages ? ("\(n)/\(Gate.minImages) min", .amber)
-            : n < Gate.recommended.lowerBound ? ("\(n) · \(Gate.recommended.lowerBound)–\(Gate.recommended.upperBound) recommended", .amber)
-            : ("\(n) images", .ok)
+            n < Gate.minImages ? (L10n.tr("\(n)/\(Gate.minImages) min"), .amber)
+            : n < Gate.recommended.lowerBound ? (L10n.tr("\(n) · \(Gate.recommended.lowerBound)–\(Gate.recommended.upperBound) recommended"), .amber)
+            : (L10n.tr("\(n) images"), .ok)
         return HStack(spacing: 6) {
             FxDot(tone: tone, size: 6)
             Text(text).font(.fxMono(10)).foregroundStyle(Color.fxText3)
@@ -289,13 +291,13 @@ struct WorkshopEditorView: View {
 
     @ViewBuilder private var importMenu: some View {
         Button { importFiles() } label: {
-            HStack(spacing: 6) { Image(systemName: "photo.badge.plus"); Text("Import images") }
+            HStack(spacing: 6) { Image(systemName: "photo.badge.plus"); Text(L10n.tr("Import images")) }
         }
         .buttonStyle(FxSecondaryButtonStyle(height: 30, accentText: true))
         .disabled(vm.importing)
 
         Button { importFolder() } label: {
-            HStack(spacing: 6) { Image(systemName: "folder.badge.plus"); Text("Import a folder") }
+            HStack(spacing: 6) { Image(systemName: "folder.badge.plus"); Text(L10n.tr("Import a folder")) }
         }
         .buttonStyle(FxSecondaryButtonStyle(height: 30))
         .disabled(vm.importing)
@@ -306,33 +308,33 @@ struct WorkshopEditorView: View {
             let jobQueued = vm.queuedCaptionJob(for: workshopID) != nil
             HStack(spacing: 10) {
                 Button { vm.autoCaption(id: workshopID, onlyMissing: false) } label: {
-                    HStack(spacing: 6) { Image(systemName: "sparkles"); Text("Auto-caption all") }
+                    HStack(spacing: 6) { Image(systemName: "sparkles"); Text(L10n.tr("Auto-caption all")) }
                 }
                 .buttonStyle(FxSecondaryButtonStyle(height: 30, accentText: true))
                 .disabled(vm.importing || jobQueued)
-                .help(jobQueued ? "A caption job for this workshop is already queued"
-                                : "Caption every image with the vision model — runs now, or queues behind the current training")
+                .help(jobQueued ? L10n.tr("A caption job for this workshop is already queued")
+                                : L10n.tr("Caption every image with the vision model — runs now, or queues behind the current training"))
 
                 if missingCaptions > 0 {
                     Button { vm.autoCaption(id: workshopID, onlyMissing: true) } label: {
-                        Text("Generate \(missingCaptions) missing")
+                        Text(L10n.tr("Generate \(missingCaptions) missing"))
                     }
                     .buttonStyle(FxGhostButtonStyle(height: 30))
                     .disabled(vm.importing || jobQueued)
-                    .help(jobQueued ? "A caption job for this workshop is already queued"
-                                    : "Caption only the images without one — runs now, or queues behind the current training")
+                    .help(jobQueued ? L10n.tr("A caption job for this workshop is already queued")
+                                    : L10n.tr("Caption only the images without one — runs now, or queues behind the current training"))
                 }
 
                 Button { showCaptionTools = true } label: {
-                    HStack(spacing: 6) { Image(systemName: "text.magnifyingglass"); Text("Caption tools") }
+                    HStack(spacing: 6) { Image(systemName: "text.magnifyingglass"); Text(L10n.tr("Caption tools")) }
                 }
                 .buttonStyle(FxGhostButtonStyle(height: 30))
                 .disabled(vm.importing)
-                .help("Find & replace or append/prepend across every caption")
+                .help(L10n.tr("Find & replace or append/prepend across every caption"))
                 .popover(isPresented: $showCaptionTools, arrowEdge: .bottom) { captionToolsPopover }
 
                 Spacer()
-                Text(missingCaptions == 0 ? "All captioned" : "\(w.images.count - missingCaptions)/\(w.images.count) captioned")
+                Text(missingCaptions == 0 ? L10n.tr("All captioned") : L10n.tr("\(w.images.count - missingCaptions)/\(w.images.count) captioned"))
                     .font(.fxMono(10)).foregroundStyle(Color.fxText3)
             }
         }
@@ -344,13 +346,15 @@ struct WorkshopEditorView: View {
            case .caption(_, _, let onlyMissing) = job {
             HStack(spacing: 10) {
                 FxDot(tone: .amber, size: 6)
-                Text("Caption job queued\(vm.queuePosition(of: job.id).map { " (#\($0))" } ?? "") — \(onlyMissing ? "missing captions only" : "all images"). It starts automatically when the current work finishes.")
+                Text((onlyMissing
+                    ? L10n.tr("Caption job queued\(vm.queuePosition(of: job.id).map { " (#\($0))" } ?? "") — missing captions only. It starts automatically when the current work finishes.")
+                    : L10n.tr("Caption job queued\(vm.queuePosition(of: job.id).map { " (#\($0))" } ?? "") — all images. It starts automatically when the current work finishes.")))
                     .font(.fx(11)).foregroundStyle(Color.fxText2)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                Button("Remove") { vm.dequeueCaptionJob(for: workshopID) }
+                Button(L10n.tr("Remove")) { vm.dequeueCaptionJob(for: workshopID) }
                     .buttonStyle(FxGhostButtonStyle(height: 26))
-                    .help("Remove the caption job from the queue")
+                    .help(L10n.tr("Remove the caption job from the queue"))
             }
             .padding(.vertical, 8).padding(.horizontal, 11)
             .background(Color.fxInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -370,26 +374,28 @@ struct WorkshopEditorView: View {
         let amendHasTrigger = TrainingViewModel.captionContainsTrigger(amendText, trigger: trimmedTrigger)
         let amendEmpty = amendText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return VStack(alignment: .leading, spacing: 12) {
-            Text("Caption tools").font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxText)
+            Text(L10n.tr("Caption tools")).font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxText)
 
             VStack(alignment: .leading, spacing: 7) {
-                Text("Find & replace").fxLabel()
-                TextField("Find (ex: bicycle, blue mug…)", text: $findText)
+                Text(L10n.tr("Find & replace")).fxLabel()
+                TextField(L10n.tr("Find (ex: bicycle, blue mug…)"), text: $findText)
                     .textFieldStyle(.plain).font(.fx(12)).foregroundStyle(Color.fxText)
                     .padding(.vertical, 7).padding(.horizontal, 10).fxInsetField()
-                TextField("Replace with (empty = remove)", text: $replaceText)
+                TextField(L10n.tr("Replace with (empty = remove)"), text: $replaceText)
                     .textFieldStyle(.plain).font(.fx(12)).foregroundStyle(Color.fxText)
                     .padding(.vertical, 7).padding(.horizontal, 10).fxInsetField()
-                Toggle("Ignore case", isOn: $ignoreCase)
+                Toggle(L10n.tr("Ignore case"), isOn: $ignoreCase)
                     .font(.fx(11)).foregroundStyle(Color.fxText2).toggleStyle(.checkbox)
                 HStack {
                     // Live preview BEFORE applying: how many captions the find phrase touches.
-                    Text(findText.isEmpty ? "Type a phrase to preview its reach."
-                                          : "Affects \(matches) of \(total) caption\(total == 1 ? "" : "s").")
+                    Text(findText.isEmpty ? L10n.tr("Type a phrase to preview its reach.")
+                                          : (total == 1
+        ? L10n.tr("Affects \(matches) of \(total) caption.")
+        : L10n.tr("Affects \(matches) of \(total) captions.")))
                         .font(.fx(11))
                         .foregroundStyle(findText.isEmpty || matches == 0 ? Color.fxText3 : Color.fxAccent)
                     Spacer()
-                    Button("Replace") {
+                    Button(L10n.tr("Replace")) {
                         vm.bulkReplaceCaptions(id: workshopID, find: findText,
                                                replace: replaceText, caseInsensitive: ignoreCase)
                     }
@@ -401,19 +407,21 @@ struct WorkshopEditorView: View {
             Divider().overlay(Color.fxBorder)
 
             VStack(alignment: .leading, spacing: 7) {
-                Text("Add to every caption").fxLabel()
-                TextField("Phrase (ex: a photo, studio lighting…)", text: $amendText)
+                Text(L10n.tr("Add to every caption")).fxLabel()
+                TextField(L10n.tr("Phrase (ex: a photo, studio lighting…)"), text: $amendText)
                     .textFieldStyle(.plain).font(.fx(12)).foregroundStyle(Color.fxText)
                     .padding(.vertical, 7).padding(.horizontal, 10).fxInsetField()
                 HStack(spacing: 8) {
-                    Button("Prepend") { vm.bulkAmendCaptions(id: workshopID, phrase: amendText, prepend: true) }
+                    Button(L10n.tr("Prepend")) { vm.bulkAmendCaptions(id: workshopID, phrase: amendText, prepend: true) }
                         .buttonStyle(FxSecondaryButtonStyle(height: 26))
                         .disabled(amendEmpty || amendHasTrigger)
-                    Button("Append") { vm.bulkAmendCaptions(id: workshopID, phrase: amendText, prepend: false) }
+                    Button(L10n.tr("Append")) { vm.bulkAmendCaptions(id: workshopID, phrase: amendText, prepend: false) }
                         .buttonStyle(FxSecondaryButtonStyle(height: 26))
                         .disabled(amendEmpty || amendHasTrigger)
                     Spacer()
-                    Text("\(total) caption\(total == 1 ? "" : "s")")
+                    Text((total == 1
+                        ? L10n.tr("\(total) caption")
+                        : L10n.tr("\(total) captions")))
                         .font(.fxMono(10)).foregroundStyle(Color.fxText3)
                 }
             }
@@ -422,7 +430,7 @@ struct WorkshopEditorView: View {
                 HStack(alignment: .top, spacing: 7) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 10)).foregroundStyle(Color.fxAccent)
-                    Text("Don't put the trigger “\(trimmedTrigger)” into captions — it's added automatically at train time.")
+                    Text(L10n.tr("Don't put the trigger “\(trimmedTrigger)” into captions — it's added automatically at train time."))
                         .font(.fx(10.5)).foregroundStyle(Color.fxText2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -448,15 +456,15 @@ struct WorkshopEditorView: View {
                             .font(.system(size: 9, weight: .semibold))
                             .rotationEffect(.degrees(showInstruction ? 90 : 0))
                             .foregroundStyle(Color.fxText3)
-                        Text("Caption instruction").font(.fx(12, weight: .medium)).foregroundStyle(Color.fxText2)
+                        Text(L10n.tr("Caption instruction")).font(.fx(12, weight: .medium)).foregroundStyle(Color.fxText2)
                         if !captionInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Text("custom").font(.fxMono(9.5)).foregroundStyle(Color.fxAccent)
+                            Text(L10n.tr("custom")).font(.fxMono(9.5)).foregroundStyle(Color.fxAccent)
                         }
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("What the vision model is asked to do when auto-captioning")
+                .help(L10n.tr("What the vision model is asked to do when auto-captioning"))
 
                 if showInstruction {
                     ZStack(alignment: .topLeading) {
@@ -476,14 +484,14 @@ struct WorkshopEditorView: View {
                     .frame(height: 110)
                     .fxInsetField()
                     HStack {
-                        Text("Sent to the vision model with every auto-caption. Empty = the \(conceptType.label) preset. Never include the trigger word — it's added at train time.")
+                        Text(L10n.tr("Sent to the vision model with every auto-caption. Empty = the \(conceptType.label) preset. Never include the trigger word — it's added at train time."))
                             .font(.fx(11)).foregroundStyle(Color.fxText3)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer()
                         if !captionInstruction.isEmpty {
-                            Button("Reset to default") { captionInstruction = ""; scheduleSave() }
+                            Button(L10n.tr("Reset to default")) { captionInstruction = ""; scheduleSave() }
                                 .buttonStyle(FxGhostButtonStyle(height: 26))
-                                .help("Go back to the \(conceptType.label) preset")
+                                .help(L10n.tr("Go back to the \(conceptType.label) preset"))
                         }
                     }
                 }
@@ -498,11 +506,13 @@ struct WorkshopEditorView: View {
         if n > 0, !vm.captioning {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(Color.fxAccent)
-                Text("\(n) caption\(n == 1 ? "" : "s") contain\(n == 1 ? "s" : "") the trigger “\(trimmedTrigger)”. It's added automatically at train time — inside the caption it gets doubled, which weakens what it learns.")
+                Text(n == 1
+                    ? L10n.tr("\(n) caption contains the trigger “\(trimmedTrigger)”. It's added automatically at train time — inside the caption it gets doubled, which weakens what it learns.")
+                    : L10n.tr("\(n) captions contain the trigger “\(trimmedTrigger)”. It's added automatically at train time — inside the caption it gets doubled, which weakens what it learns."))
                     .font(.fx(11)).foregroundStyle(Color.fxText2)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                Button("Remove from captions") { vm.stripTriggerFromCaptions(id: workshopID, trigger: trimmedTrigger) }
+                Button(L10n.tr("Remove from captions")) { vm.stripTriggerFromCaptions(id: workshopID, trigger: trimmedTrigger) }
                     .buttonStyle(FxGhostButtonStyle(height: 26, accentText: true))
             }
             .padding(.vertical, 8).padding(.horizontal, 11)
@@ -515,17 +525,17 @@ struct WorkshopEditorView: View {
     private var captioningRow: some View {
         HStack(spacing: 10) {
             FxDot(tone: .amber, live: true, size: 7)
-            Text(vm.captionStatus ?? "Captioning with the vision model…")
+            Text(vm.captionStatus ?? L10n.tr("Captioning with the vision model…"))
                 .font(.fxMono(11)).foregroundStyle(Color.fxText2).lineLimit(1)
             Spacer()
             if vm.captionTotal > 1 {
                 Text("\(vm.captionDone)/\(vm.captionTotal)")
                     .font(.fxMono(10)).foregroundStyle(Color.fxText3)
-                    .help("Captions saved so far — each one is stored the moment it's ready")
+                    .help(L10n.tr("Captions saved so far — each one is stored the moment it's ready"))
             }
-            Button("Cancel") { vm.cancelCaptioning() }
+            Button(L10n.tr("Cancel")) { vm.cancelCaptioning() }
                 .buttonStyle(FxGhostButtonStyle(height: 28))
-                .help("Stop after the current image — captions already made are kept")
+                .help(L10n.tr("Stop after the current image — captions already made are kept"))
         }
         .padding(.vertical, 2)
     }
@@ -534,13 +544,13 @@ struct WorkshopEditorView: View {
         FxDropZone(isTargeted: dropTargeted) {
             VStack(spacing: 10) {
                 Image(systemName: "square.and.arrow.down").font(.system(size: 20)).foregroundStyle(Color.fxText3.opacity(0.85))
-                Text("Drop your images here").font(.fx(13, weight: .medium)).foregroundStyle(Color.fxText2)
-                Text("JPEG · PNG · HEIC · WEBP — a sibling .txt caption is picked up automatically")
+                Text(L10n.tr("Drop your images here")).font(.fx(13, weight: .medium)).foregroundStyle(Color.fxText2)
+                Text(L10n.tr("JPEG · PNG · HEIC · WEBP — a sibling .txt caption is picked up automatically"))
                     .font(.fx(11)).foregroundStyle(Color.fxText3)
                 HStack(spacing: 10) {
-                    Button { importFiles() } label: { Text("Import images") }
+                    Button { importFiles() } label: { Text(L10n.tr("Import images")) }
                         .buttonStyle(FxSecondaryButtonStyle(height: 30, accentText: true))
-                    Button { importFolder() } label: { Text("Import a folder") }
+                    Button { importFolder() } label: { Text(L10n.tr("Import a folder")) }
                         .buttonStyle(FxSecondaryButtonStyle(height: 30))
                 }
                 .padding(.top, 2)
@@ -556,17 +566,17 @@ struct WorkshopEditorView: View {
         let runs = workshop.map { vm.runs(for: $0) } ?? []
         if !runs.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Trainings").font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxText2)
+                Text(L10n.tr("Trainings")).font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxText2)
                 ForEach(runs) { run in
                     HStack(spacing: 10) {
                         // Whole left region opens the live monitor.
                         Button { vm.presentRun(run.id) } label: {
                             HStack(spacing: 10) {
-                                FxDot(tone: tone(run.status), live: run.status.isActive, size: 7)
+                                FxDot(tone: run.status.tone, live: run.status.isActive, size: 7)
                                 Text(run.name).font(.fxMono(12)).foregroundStyle(Color.fxText).lineLimit(1)
                                 Text(run.status.label).font(.fxMono(10)).foregroundStyle(Color.fxText3)
-                                if let pos = vm.queuePosition(of: run.id) { queuedChip(pos) }
-                                Text("· \(run.tier.shortName) · \(run.params.maxSteps) steps · \(run.params.maxResolution)px")
+                                if let pos = vm.queuePosition(of: run.id) { TrainingQueuedChip(position: pos) }
+                                Text(L10n.tr("· \(run.tier.shortName) · \(run.params.maxSteps) steps · \(run.params.maxResolution)px"))
                                     .font(.fxMono(10)).foregroundStyle(Color.fxText3).lineLimit(1)
                                 if run.id == vm.activeRunID {
                                     Text("\(vm.activeRun?.runtime.currentStep ?? 0)/\(run.params.maxSteps)")
@@ -577,14 +587,14 @@ struct WorkshopEditorView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        runOpenButton(run)
+                        TrainingRunOpenButton(vm: vm, run: run)
                         Button(role: .destructive) { vm.deleteRun(run) } label: {
                             Image(systemName: "trash").font(.system(size: 11))
                         }
                         .buttonStyle(.plain).foregroundStyle(Color.fxText3)
-                        .disabled(run.id == vm.activeRunID)
-                        .opacity(run.id == vm.activeRunID ? 0.4 : 1)
-                        .help(run.id == vm.activeRunID ? "Stop the training before deleting it" : "Delete this training and its files")
+                        .disabled(run.id == vm.activeRunID || run.id == vm.finalizingRunID)
+                        .opacity(run.id == vm.activeRunID || run.id == vm.finalizingRunID ? 0.4 : 1)
+                        .help(run.id == vm.activeRunID ? L10n.tr("Stop the training before deleting it") : L10n.tr("Delete this training and its files"))
                     }
                     .padding(.vertical, 8).padding(.horizontal, 12)
                     .background(Color.fxInset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -593,7 +603,7 @@ struct WorkshopEditorView: View {
                         Button {
                             vm.duplicateAsDraft(run)
                         } label: {
-                            Label("Duplicate as new draft", systemImage: "plus.square.on.square")
+                            Label(L10n.tr("Duplicate as new draft"), systemImage: "plus.square.on.square")
                         }
                         .disabled(!vm.canDuplicate(run))
                     }
@@ -601,41 +611,6 @@ struct WorkshopEditorView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .fxCard(padding: 16)
-        }
-    }
-
-    private func tone(_ status: TrainingRunStatus) -> FxTone {
-        switch status {
-        case .training, .preparing, .loadingModel: return .amber
-        case .completed, .published:               return .ok
-        case .failed, .cancelled:                  return .danger
-        default:                                   return .idle
-        }
-    }
-
-    /// Small "queued #N" pill shown on a run that's waiting in the auto-chain queue.
-    private func queuedChip(_ pos: Int) -> some View {
-        Text("queued #\(pos)")
-            .font(.fxMono(9.5)).foregroundStyle(Color.fxAccent)
-            .padding(.vertical, 2).padding(.horizontal, 6)
-            .background(Color.fxAccentSoft, in: Capsule())
-    }
-
-    /// A clear affordance in place of the old bare chevron: "▶ Start" for a Draft, "Open ›" otherwise.
-    /// Both open the live monitor — the actual (gated) Start button lives there.
-    @ViewBuilder private func runOpenButton(_ run: TrainingRun) -> some View {
-        if run.status == .draft {
-            Button { vm.presentRun(run.id) } label: {
-                HStack(spacing: 5) { Image(systemName: "play.fill").font(.system(size: 9)); Text("Start") }
-            }
-            .buttonStyle(FxSecondaryButtonStyle(height: 26, accentText: true))
-            .help("Open to start this training")
-        } else {
-            Button { vm.presentRun(run.id) } label: {
-                HStack(spacing: 5) { Text("Open"); Image(systemName: "chevron.right").font(.system(size: 9)) }
-            }
-            .buttonStyle(FxGhostButtonStyle(height: 26, accentText: true))
-            .help(run.status.isActive ? "Open the live monitor" : "Open this training")
         }
     }
 
@@ -665,11 +640,11 @@ struct WorkshopEditorView: View {
 
     private var blockers: [String] {
         var b: [String] = []
-        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { b.append("Give the workshop a name") }
-        if trimmedTrigger.isEmpty { b.append("Add a trigger word") }
-        else if triggerHasSpace { b.append("Trigger word must be a single word (no spaces)") }
-        if descLen < Gate.minDescription { b.append("\(Gate.minDescription - descLen) more character(s) in the description") }
-        if imageCount < Gate.minImages { b.append("\(Gate.minImages - imageCount) more image(s) (minimum \(Gate.minImages))") }
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { b.append(L10n.tr("Give the workshop a name")) }
+        if trimmedTrigger.isEmpty { b.append(L10n.tr("Add a trigger word")) }
+        else if triggerHasSpace { b.append(L10n.tr("Trigger word must be a single word (no spaces)")) }
+        if descLen < Gate.minDescription { b.append(L10n.tr("\(Gate.minDescription - descLen) more character(s) in the description")) }
+        if imageCount < Gate.minImages { b.append(L10n.tr("\(Gate.minImages - imageCount) more image(s) (minimum \(Gate.minImages))")) }
         return b
     }
     private var isReady: Bool { blockers.isEmpty }
@@ -708,14 +683,14 @@ struct WorkshopEditorView: View {
         let p = NSOpenPanel()
         p.canChooseFiles = true; p.canChooseDirectories = false; p.allowsMultipleSelection = true
         p.allowedContentTypes = [.image]
-        p.message = "Choose images to add to this workshop"
+        p.message = L10n.tr("Choose images to add to this workshop")
         if p.runModal() == .OK { vm.importImages(into: workshopID, urls: p.urls) }
     }
 
     private func importFolder() {
         let p = NSOpenPanel()
         p.canChooseFiles = false; p.canChooseDirectories = true; p.allowsMultipleSelection = false
-        p.message = "Choose a folder of images (sibling .txt captions are picked up)"
+        p.message = L10n.tr("Choose a folder of images (sibling .txt captions are picked up)")
         if p.runModal() == .OK, let u = p.url { vm.importImages(into: workshopID, urls: [u]) }
     }
 

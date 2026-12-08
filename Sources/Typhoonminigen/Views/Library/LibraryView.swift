@@ -23,9 +23,11 @@ struct LibraryView: View {
     let goToGenerate: () -> Void
     var openQueue: () -> Void = {}
 
-    @AppStorage("librarySelectedStudio") private var studioID = "cinema"
+    @AppStorage("librarySelectedStudio", store: AppRuntime.defaults) private var studioID = "cinema"
     @State private var showHonesty = false
     @State private var queueNote = ""   // transient "Added X — N in queue" feedback
+    @State private var searchText = ""
+    @State private var allSections = false
 
     // Observing the stores so the grid re-renders when a card/studio is hidden, restored, or added.
     @State private var vis = LibraryVisibilityStore.shared
@@ -40,7 +42,18 @@ struct LibraryView: View {
     @State private var confirmDeleteAll = false
     @State private var editorDraft: SceneRecipe?   // non-nil → the card editor sheet is up
 
-    // ── Visibility-aware data ─────────────────────────────────────────────────────
+    init(vm: GenerateViewModel, goToGenerate: @escaping () -> Void,
+         openQueue: @escaping () -> Void = {}, preferences: UserDefaults = AppRuntime.defaults,
+         initialSearch: String = "", initialAllSections: Bool = false) {
+        self.vm = vm
+        self.goToGenerate = goToGenerate
+        self.openQueue = openQueue
+        _studioID = AppStorage(wrappedValue: "cinema", "librarySelectedStudio", store: preferences)
+        _searchText = State(initialValue: initialSearch)
+        _allSections = State(initialValue: initialAllSections)
+    }
+
+    // MARK: Visibility-aware data
     private var visibleStudios: [LibraryStudio] { LibraryCatalog.studios() }
     /// The studio actually shown: the saved selection if still visible, else the first visible one
     /// (nil only when the user deleted everything). Computed — never writes state during body.
@@ -49,26 +62,37 @@ struct LibraryView: View {
         return visibleStudios.first?.id
     }
     private var recipes: [SceneRecipe] {
-        guard let sid = effectiveStudioID else { return [] }
-        return LibraryCatalog.recipes(in: sid)
+        let sectionIDs = allSections || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? visibleStudios.map(\.id) : effectiveStudioID.map { [$0] } ?? []
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return sectionIDs.flatMap { LibraryCatalog.recipes(in: $0) }.filter { recipe in
+            query.isEmpty || [recipe.title, recipe.subjectExample, recipe.note, recipe.id]
+                .contains { $0.localizedCaseInsensitiveContains(query) }
+        }
     }
     private var currentStudio: LibraryStudio? {
         effectiveStudioID.flatMap { id in visibleStudios.first { $0.id == id } }
     }
 
     // chip id → label, over built-ins + the generated Library chips.
-    private static let chipLabel: [String: String] =
-        Dictionary(PromptPresets.all.map { ($0.id, $0.label) }, uniquingKeysWith: { a, _ in a })
+    private static var chipLabel: [String: String] {
+        Dictionary(PromptPresets.all.map { ($0.id, $0.displayLabel) }, uniquingKeysWith: { a, _ in a })
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 header
+                searchBar
                 studioRow
                 queueBar
+                if let storageError = customs.lastError ?? customStudios.lastError ?? vis.lastError {
+                    Text(storageError).font(.fx(11.5)).foregroundStyle(Color.fxDanger)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 if let err = vm.errorMessage, !err.isEmpty {
                     Text(err)
-                        .font(.fx(11.5)).foregroundStyle(.red)
+                        .font(.fx(11.5)).foregroundStyle(Color.fxDanger)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else if !queueNote.isEmpty {
                     Text(queueNote)
@@ -85,107 +109,109 @@ struct LibraryView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .confirmationDialog(
-            "Hide “\(confirmHideRecipe?.title ?? "")”?",
+            L10n.tr("Hide “\(confirmHideRecipe?.displayTitle ?? "")”?"),
             isPresented: Binding(get: { confirmHideRecipe != nil }, set: { if !$0 { confirmHideRecipe = nil } }),
             titleVisibility: .visible
         ) {
-            Button("Hide card", role: .destructive) {
+            Button(L10n.tr("Hide card"), role: .destructive) {
                 if let r = confirmHideRecipe { vis.hideRecipe(r.id) }
                 confirmHideRecipe = nil
             }
-            Button("Cancel", role: .cancel) { confirmHideRecipe = nil }
-        } message: { Text("It's removed from the Library but not deleted — use Restore all to bring it back.") }
+            Button(L10n.tr("Cancel"), role: .cancel) { confirmHideRecipe = nil }
+        } message: { Text(L10n.tr("It's removed from the Library but not deleted — use Restore all to bring it back.")) }
         .confirmationDialog(
-            "Delete “\(confirmDeleteCustom?.title ?? "")”?",
+            L10n.tr("Delete “\(confirmDeleteCustom?.title ?? "")”?"),
             isPresented: Binding(get: { confirmDeleteCustom != nil }, set: { if !$0 { confirmDeleteCustom = nil } }),
             titleVisibility: .visible
         ) {
-            Button("Delete card", role: .destructive) {
-                if let r = confirmDeleteCustom { customs.remove(r.id) }
+            Button(L10n.tr("Delete card"), role: .destructive) {
+                if let r = confirmDeleteCustom, customs.remove(r.id) { Self.previewCache.removeAllObjects() }
                 confirmDeleteCustom = nil
             }
-            Button("Cancel", role: .cancel) { confirmDeleteCustom = nil }
-        } message: { Text("This is your own card — deleting it is permanent.") }
+            Button(L10n.tr("Cancel"), role: .cancel) { confirmDeleteCustom = nil }
+        } message: { Text(L10n.tr("This is your own card — deleting it is permanent.")) }
         .confirmationDialog(
-            "Delete this whole section?",
+            L10n.tr("Delete this whole section?"),
             isPresented: Binding(get: { confirmDeleteStudio != nil }, set: { if !$0 { confirmDeleteStudio = nil } }),
             titleVisibility: .visible
         ) {
-            Button("Delete section", role: .destructive) {
+            Button(L10n.tr("Delete section"), role: .destructive) {
                 if let s = confirmDeleteStudio {
-                    vis.hideStudio(s.id)
+                    guard vis.hideStudio(s.id) else { return }
                     if studioID == s.id { studioID = LibraryCatalog.studios().first?.id ?? studioID }
                 }
                 confirmDeleteStudio = nil
             }
-            Button("Cancel", role: .cancel) { confirmDeleteStudio = nil }
-        } message: { Text("The whole “\(confirmDeleteStudio?.title ?? "")” section is hidden — use Restore all to bring it back.") }
+            Button(L10n.tr("Cancel"), role: .cancel) { confirmDeleteStudio = nil }
+        } message: { Text(L10n.tr("The whole “\(confirmDeleteStudio?.displayTitle ?? "")” section is hidden — use Restore all to bring it back.")) }
         .confirmationDialog(
-            "Delete your section “\(confirmDeleteCustomStudio?.title ?? "")”?",
+            L10n.tr("Delete your section “\(confirmDeleteCustomStudio?.title ?? "")”?"),
             isPresented: Binding(get: { confirmDeleteCustomStudio != nil }, set: { if !$0 { confirmDeleteCustomStudio = nil } }),
             titleVisibility: .visible
         ) {
-            Button("Delete section & its cards", role: .destructive) {
+            Button(L10n.tr("Delete section & its cards"), role: .destructive) {
                 if let s = confirmDeleteCustomStudio { deleteCustomSection(s) }
                 confirmDeleteCustomStudio = nil
             }
-            Button("Cancel", role: .cancel) { confirmDeleteCustomStudio = nil }
+            Button(L10n.tr("Cancel"), role: .cancel) { confirmDeleteCustomStudio = nil }
         } message: {
             let n = confirmDeleteCustomStudio.map { customs.recipes(in: $0.id).count } ?? 0
-            Text("This is your own section. Deleting it permanently removes it and its \(n) card\(n == 1 ? "" : "s").")
+            Text((n == 1
+                ? L10n.tr("This is your own section. Deleting it permanently removes it and its \(n) card.")
+                : L10n.tr("This is your own section. Deleting it permanently removes it and its \(n) cards.")))
         }
         .confirmationDialog(
-            "Delete the entire Library?",
+            L10n.tr("Delete the entire Library?"),
             isPresented: $confirmDeleteAll,
             titleVisibility: .visible
         ) {
-            Button("Delete everything", role: .destructive) { vis.hideEverything() }
-            Button("Cancel", role: .cancel) { }
-        } message: { Text("Every built-in card and section is hidden. Your own cards stay. Restore all brings the library back.") }
+            Button(L10n.tr("Delete everything"), role: .destructive) { vis.hideEverything() }
+            Button(L10n.tr("Cancel"), role: .cancel) { }
+        } message: { Text(L10n.tr("Every built-in card and section is hidden. Your own cards stay. Restore all brings the library back.")) }
+        .onChange(of: customs.items) { _, _ in vm.forgetDeletedReferenceAssets() }
         .sheet(item: $editorDraft) { draft in
-            CardEditorView(draft: draft) { saved in
-                if customs.items.contains(where: { $0.id == saved.id }) { customs.update(saved) }
-                else { customs.add(saved) }
+            CardEditorView(draft: draft, describeFrom: descriptionSource(for: draft),
+                           onDescribe: { try await vm.describeForArchive(imageURL: $0) }) { saved in
                 studioID = saved.studio
                 editorDraft = nil
             } onCancel: { editorDraft = nil }
         }
     }
 
-    // ── Header ────────────────────────────────────────────────────────────────
+    // MARK: Header
     private var header: some View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Library").font(.fx(20, weight: .bold)).foregroundStyle(Color.fxText)
-                Text("Pick what you want to make — one tap loads a ready scene into Generate. Edit the subject, then press Generate.")
+                Text(L10n.tr("Library")).font(.fx(20, weight: .bold)).foregroundStyle(Color.fxText)
+                Text(L10n.tr("Pick what you want to make — one tap loads a ready scene into Generate. Edit the subject, then press Generate."))
                     .font(.fx(12)).foregroundStyle(Color.fxText3)
             }
             Spacer(minLength: 12)
             VStack(alignment: .trailing, spacing: 6) {
                 HStack(spacing: 8) {
                     Button { editorDraft = blankDraft() } label: {
-                        HStack(spacing: 5) { Image(systemName: "plus").fxIcon(10); Text("New card") }
+                        HStack(spacing: 5) { Image(systemName: "plus").fxIcon(10); Text(L10n.tr("New card")) }
                     }
                     .buttonStyle(FxGhostButtonStyle(height: 28))
-                    .help("Create your own preset card — a full scene you can reuse and queue like the built-ins.")
+                    .help(L10n.tr("Create your own preset card — a full scene you can reuse and queue like the built-ins."))
 
                     editToggle
-                        .help("Turn on delete controls for cards and sections.")
+                        .help(L10n.tr("Turn on delete controls for cards and sections."))
                 }
                 if vis.totalHiddenCount > 0 {
                     Button { vis.restoreAll() } label: {
-                        Text("Restore all (\(vis.totalHiddenCount) hidden)")
+                        Text(L10n.tr("Restore all (\(vis.totalHiddenCount) hidden)"))
                             .font(.fx(10)).foregroundStyle(Color.fxText3)
                     }
                     .buttonStyle(.plain)
-                    .help("Bring back every card and section you hid.")
+                    .help(L10n.tr("Bring back every card and section you hid."))
                 }
                 if editMode {
                     Button(role: .destructive) { confirmDeleteAll = true } label: {
-                        Text("Delete all").font(.fx(10.5, weight: .semibold)).foregroundStyle(Color.fxDanger)
+                        Text(L10n.tr("Delete all")).font(.fx(10.5, weight: .semibold)).foregroundStyle(Color.fxDanger)
                     }
                     .buttonStyle(.plain)
-                    .help("Hide the entire built-in library at once (reversible with Restore all).")
+                    .help(L10n.tr("Hide the entire built-in library at once (reversible with Restore all)."))
                 }
             }
         }
@@ -194,7 +220,7 @@ struct LibraryView: View {
     private var editToggleLabel: some View {
         HStack(spacing: 5) {
             Image(systemName: editMode ? "checkmark" : "trash").fxIcon(10)
-            Text(editMode ? "Done" : "Edit")
+            Text(editMode ? L10n.tr("Done") : L10n.tr("Edit"))
         }
     }
     @ViewBuilder private var editToggle: some View {
@@ -207,7 +233,32 @@ struct LibraryView: View {
         }
     }
 
-    // ── Studio selector + honesty toggle ────────────────────────────────────────
+    // MARK: Search, studio selector and honesty toggle
+    private var searchBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                HStack(spacing: 7) {
+                    Image(systemName: "magnifyingglass").fxIcon().foregroundStyle(Color.fxText3)
+                    TextField(L10n.tr("Search all sections"), text: $searchText)
+                        .textFieldStyle(.plain).font(.fx(12))
+                    if !searchText.isEmpty {
+                        Button { searchText = "" } label: { Image(systemName: "xmark.circle.fill").fxIcon() }
+                            .buttonStyle(.plain).accessibilityLabel(L10n.tr("Clear search"))
+                    }
+                }.padding(9).background(Color.fxInset, in: RoundedRectangle(cornerRadius: 8))
+            }
+            HStack(spacing: 12) {
+                Toggle(L10n.tr("All sections"), isOn: $allSections).toggleStyle(.checkbox)
+                Text(L10n.tr("\(recipes.count) cards")).font(.fx(11)).foregroundStyle(Color.fxText3)
+                Spacer(minLength: 0)
+            }
+            if !ImportedPresetCatalog.isAvailable {
+                Text(L10n.tr("The Library catalog could not be loaded."))
+                    .font(.fx(11)).foregroundStyle(Color.fxWarning)
+            }
+        }
+    }
+
     private var studioRow: some View {
         FxFlowLayout(spacing: 7, lineSpacing: 7) {
             ForEach(visibleStudios) { studio in
@@ -217,24 +268,24 @@ struct LibraryView: View {
         }
     }
 
-    // ── Queue bar — appears once you've added scenes; run or open without leaving ────────
+    // MARK: Queue bar — appears once you've added scenes; run or open without leaving
     @ViewBuilder private var queueBar: some View {
         if !vm.queue.isEmpty {
             HStack(spacing: 10) {
                 Image(systemName: "list.bullet.rectangle").fxIcon().foregroundStyle(Color.fxAccent)
-                Text(vm.queueRunning ? "Running — \(vm.queue.count) left" : "\(vm.queue.count) in queue")
+                Text(vm.queueRunning ? L10n.tr("Running — \(vm.queue.count) left") : L10n.tr("\(vm.queue.count) in queue"))
                     .font(.fx(12, weight: .semibold)).foregroundStyle(Color.fxText)
                 Spacer()
                 if !vm.queueRunning {
                     Button { vm.runAll() } label: {
-                        HStack(spacing: 6) { Image(systemName: "play.fill").fxIcon(10); Text("Run all") }
+                        HStack(spacing: 6) { Image(systemName: "play.fill").fxIcon(10); Text(L10n.tr("Run all")) }
                     }
                     .buttonStyle(FxPrimaryButtonStyle(height: 28, fullWidth: false))
-                    .help("Generate every queued task, one after another.")
+                    .help(L10n.tr("Generate every queued task, one after another."))
                 }
-                Button { openQueue() } label: { Text("Open").font(.fx(11.5)) }
+                Button { openQueue() } label: { Text(L10n.tr("Open")).font(.fx(11.5)) }
                     .buttonStyle(FxGhostButtonStyle(height: 28))
-                    .help("Open the Queue tab to reorder, edit or remove tasks.")
+                    .help(L10n.tr("Open the Queue tab to reorder, edit or remove tasks."))
             }
             .padding(.vertical, 9).padding(.horizontal, 12)
             .background(Color.fxInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -244,30 +295,32 @@ struct LibraryView: View {
     }
 
     private func studioChip(_ studio: LibraryStudio) -> some View {
-        let active = !showHonesty && studio.id == effectiveStudioID
+        let active = !showHonesty && !allSections && searchText.isEmpty && studio.id == effectiveStudioID
         return Button {
             showHonesty = false
             studioID = studio.id
+            allSections = false
+            searchText = ""
             queueNote = ""
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: studio.icon).fxIcon()
-                Text(studio.title).font(.fx(12, weight: active ? .semibold : .regular))
+                Text(studio.displayTitle).font(.fx(12, weight: active ? .semibold : .regular))
                 if studio.badge == .yellow { FxDot(tone: .amber, size: 7) }
             }
             .foregroundStyle(active ? Color.fxText : Color.fxText2)
             .fxChip(accent: active, padV: 5, padH: 10)
         }
         .buttonStyle(.plain)
-        .help(studio.priority == .top ? "Top-quality area for this model." : studio.title)
+        .help(studio.priority == .top ? L10n.tr("Top-quality area for this model.") : studio.displayTitle)
         .contextMenu {
             if CustomStudioStore.isCustom(studio.id) {
                 Button(role: .destructive) { confirmDeleteCustomStudio = studio } label: {
-                    Label("Delete this section", systemImage: "trash")
+                    Label(L10n.tr("Delete this section"), systemImage: "trash")
                 }
             } else {
                 Button(role: .destructive) { confirmDeleteStudio = studio } label: {
-                    Label("Delete this section", systemImage: "trash")
+                    Label(L10n.tr("Delete this section"), systemImage: "trash")
                 }
             }
         }
@@ -275,8 +328,9 @@ struct LibraryView: View {
 
     /// Delete a user-created section AND its cards (built-in sections are only hidden).
     private func deleteCustomSection(_ s: LibraryStudio) {
-        for card in customs.recipes(in: s.id) { customs.remove(card.id) }
-        customStudios.remove(s.id)
+        guard customs.removeMany(customs.recipes(in: s.id).map(\.id)) else { return }
+        Self.previewCache.removeAllObjects()
+        guard customStudios.remove(s.id) else { return }
         if studioID == s.id { studioID = LibraryCatalog.studios().first?.id ?? studioID }
     }
 
@@ -284,7 +338,7 @@ struct LibraryView: View {
         Button { showHonesty.toggle(); queueNote = "" } label: {
             HStack(spacing: 6) {
                 Image(systemName: "exclamationmark.triangle").fxIcon()
-                Text("What this can't do").font(.fx(12, weight: showHonesty ? .semibold : .regular))
+                Text(L10n.tr("What this can't do")).font(.fx(12, weight: showHonesty ? .semibold : .regular))
             }
             .foregroundStyle(showHonesty ? Color.fxDanger : Color.fxText3)
             .padding(.vertical, 5).padding(.horizontal, 10)
@@ -292,22 +346,25 @@ struct LibraryView: View {
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
-        .help("An honest list of what FLUX can't deliver (text, icons, real 3D, charts…) — and what to do instead.")
+        .help(L10n.tr("An honest list of what FLUX can't deliver (text, icons, real 3D, charts…) — and what to do instead."))
     }
 
-    // ── Scene grid ──────────────────────────────────────────────────────────────
+    // MARK: Scene grid
     @ViewBuilder private var sceneGrid: some View {
         if visibleStudios.isEmpty {
             emptyLibrary
         } else {
             VStack(alignment: .leading, spacing: 12) {
-                if let s = currentStudio, s.badge == .yellow {
-                    Label("These are believable images, not exportable assets — see the note on each card.",
+                if !allSections, searchText.isEmpty, let s = currentStudio, s.badge == .yellow {
+                    Label(L10n.tr("These are believable images, not exportable assets — see the note on each card."),
                           systemImage: "info.circle")
-                        .font(.fx(11)).foregroundStyle(.orange)
+                        .font(.fx(11)).foregroundStyle(Color.fxWarning)
                 }
                 if recipes.isEmpty {
-                    emptySection
+                    if !searchText.isEmpty {
+                        Text(L10n.tr("No cards match this search. Try another section or All sections."))
+                            .font(.fx(12)).foregroundStyle(Color.fxText3).padding(.vertical, 18)
+                    } else { emptySection }
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 200), spacing: 12, alignment: .top)],
                               alignment: .leading, spacing: 12) {
@@ -318,21 +375,21 @@ struct LibraryView: View {
                 }
             }
             .contextMenu {
-                Button { editorDraft = blankDraft() } label: { Label("New card here", systemImage: "plus") }
+                Button { editorDraft = blankDraft() } label: { Label(L10n.tr("New card here"), systemImage: "plus") }
             }
         }
     }
 
     private var emptyLibrary: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("The Library is empty", systemImage: "tray")
+            Label(L10n.tr("The Library is empty"), systemImage: "tray")
                 .font(.fx(14, weight: .semibold)).foregroundStyle(Color.fxText)
-            Text("You deleted every section. Bring them back, or start your own.")
+            Text(L10n.tr("You deleted every section. Bring them back, or start your own."))
                 .font(.fx(12)).foregroundStyle(Color.fxText3)
             HStack(spacing: 8) {
-                Button { vis.restoreAll() } label: { Text("Restore all") }
+                Button { vis.restoreAll() } label: { Text(L10n.tr("Restore all")) }
                     .buttonStyle(FxPrimaryButtonStyle(height: 30, fullWidth: false))
-                Button { editorDraft = blankDraft() } label: { Text("New card") }
+                Button { editorDraft = blankDraft() } label: { Text(L10n.tr("New card")) }
                     .buttonStyle(FxGhostButtonStyle(height: 30))
             }
         }
@@ -342,31 +399,34 @@ struct LibraryView: View {
 
     private var emptySection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Nothing here yet — every card in this section is hidden, or you haven't added your own.")
+            Text(L10n.tr("Nothing here yet — every card in this section is hidden, or you haven't added your own."))
                 .font(.fx(12)).foregroundStyle(Color.fxText3)
             Button { editorDraft = blankDraft() } label: {
-                HStack(spacing: 5) { Image(systemName: "plus").fxIcon(10); Text("New card") }
+                HStack(spacing: 5) { Image(systemName: "plus").fxIcon(10); Text(L10n.tr("New card")) }
             }.buttonStyle(FxGhostButtonStyle(height: 28))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .fxCard(padding: 14)
     }
 
-    /// Bundled preview thumbnail for a scene (built-in → Bundle.module/ScenePreviews/<id>.jpg;
-    /// custom → the writable AppPaths.customRecipePreviews/<id>.jpg). nil → a placeholder.
+    /// Preview thumbnail for a scene: custom → the writable AppPaths.customRecipePreview(for:);
+    /// imported → ImportedPresetCatalog; built-in → Bundle.module/ScenePreviews/<id>.jpg.
+    /// nil → a placeholder.
     private static func previewURL(for id: String) -> URL? {
         if CustomRecipeStore.isCustom(id) {
             let u = AppPaths.customRecipePreview(for: id)
             return FileManager.default.fileExists(atPath: u.path) ? u : nil
         }
+        if let imported = ImportedPresetCatalog.previewURL(id: id) { return imported }
         guard let base = Bundle.module.resourceURL else { return nil }
         let u = base.appendingPathComponent("ScenePreviews/\(id).jpg")
         return FileManager.default.fileExists(atPath: u.path) ? u : nil
     }
 
-    /// Decoded covers shared by built-in AND custom cards. An NSCache (vs the old grow-only
-    /// dictionary) evicts under memory pressure; cost = decoded-bitmap byte estimate. 24 MB holds
-    /// every 320px cover in the library comfortably while still bounding the worst case.
+    /// Decoded covers shared by built-in AND custom cards. The NSCache evicts under memory
+    /// pressure; cost = decoded-bitmap byte estimate. 24 MB holds visible covers while bounding
+    /// decoded memory even in the larger imported library. Deleting a card empties it, so a
+    /// deleted card's decoded cover does not stay in memory.
     private static let previewCache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
         cache.totalCostLimit = 24 * 1024 * 1024
@@ -390,9 +450,14 @@ struct LibraryView: View {
         return img
     }
 
+    /// Character-sheet covers are shown whole (fit) instead of cropped to the square slot.
+    private static func fitsSheetCover(_ recipe: SceneRecipe) -> Bool {
+        recipe.characterSheet != nil || recipe.studio == "import.character-sheet"
+    }
+
     /// One card cover, loaded per cell like a Gallery cell (@State image + `.task(id:)` with the
-    /// decode off-main) — switching studios used to decode 10–20 JPEGs synchronously inside ONE
-    /// body pass, and custom covers re-statted + re-decoded on EVERY body re-eval (per queue tick).
+    /// decode off-main), so switching studios never decodes many JPEGs synchronously inside one
+    /// body pass and custom covers are not re-decoded on every body re-evaluation.
     /// On a cache miss the plain placeholder shows for the frame or two a 320px jpg takes — no
     /// spinner needed at that size.
     private struct ScenePreview: View {
@@ -400,18 +465,19 @@ struct LibraryView: View {
         /// CustomRecipeStore.previewStamp at build time (0 for built-ins) — a rewritten cover
         /// changes the task id, so the load re-fires and keys a fresh cache entry.
         let stamp: Int
+        let fitsSheet: Bool
         @State private var image: NSImage?
 
         var body: some View {
-            // Fill the square and crop the overflow — EXACTLY like the Gallery grid — so previews
-            // read clean with no black letterbox bars. The image is an overlay on a square
-            // Color.clear, so a non-square thumb never participates in layout and can't push past
-            // the grid slot.
+            // Sheet covers show every panel; other covers fill the square grid slot.
+            // The overlay keeps either image aspect from changing the card geometry.
             Color.clear
                 .aspectRatio(1, contentMode: .fit)
                 .overlay {
                     if let image {
-                        Image(nsImage: image).resizable().scaledToFill()
+                        if fitsSheet {
+                            Image(nsImage: image).resizable().scaledToFit()
+                        } else { Image(nsImage: image).resizable().scaledToFill() }
                     } else {
                         Color.fxText3.opacity(0.10).overlay {
                             Image(systemName: "photo").fxIcon(22).foregroundStyle(Color.fxText3.opacity(0.5))
@@ -425,6 +491,13 @@ struct LibraryView: View {
         }
     }
 
+    /// "0 in queue" read as a failed add when the task had already started rendering.
+    private func addedNote(_ recipe: SceneRecipe, waiting n: Int) -> String {
+        n == 0 && vm.queueRunning
+            ? L10n.tr("Added “\(recipe.displayTitle)” — rendering now")
+            : L10n.tr("Added “\(recipe.displayTitle)” — \(n) in queue")
+    }
+
     private func sceneCard(_ recipe: SceneRecipe) -> some View {
         let isCustom = CustomRecipeStore.isCustom(recipe.id)
         return Button {
@@ -434,21 +507,25 @@ struct LibraryView: View {
             VStack(alignment: .leading, spacing: 8) {
                 // Reading previewStamp here (only for custom cards) subscribes the body to cover
                 // rewrites, so an edited cover refreshes without touching the built-ins' cache keys.
-                ScenePreview(id: recipe.id, stamp: isCustom ? customs.previewStamp : 0)
+                ScenePreview(id: recipe.id, stamp: isCustom ? customs.previewStamp : 0, fitsSheet: Self.fitsSheetCover(recipe))
                 HStack(alignment: .top, spacing: 6) {
                     FxDot(tone: recipe.badge == .yellow ? .amber : .ok, size: 6)
                         .padding(.top, 3)
-                    Text(recipe.title).font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxText)
+                    Text(recipe.displayTitle).font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxText)
                         .lineLimit(2, reservesSpace: true)
                     Spacer(minLength: 0)
                 }
                 Text("“\(recipe.subjectExample)”")
                     .font(.fx(11.5)).foregroundStyle(Color.fxText2)
                     .italic().lineLimit(2, reservesSpace: true)
+                if recipe.managedReferenceIDs?.isEmpty == false {
+                    Label(L10n.tr("References"), systemImage: "photo.on.rectangle.angled")
+                        .font(.fx(9.5, weight: .medium)).foregroundStyle(Color.fxAccent)
+                }
                 Text(chipSummary(recipe.chipIDs))
                     .font(.fx(10)).foregroundStyle(Color.fxText3).lineLimit(1, reservesSpace: true)
-                Text(recipe.note)
-                    .font(.fx(10.5)).foregroundStyle(recipe.badge == .yellow ? .orange : Color.fxText3)
+                Text(recipe.displayNote)
+                    .font(.fx(10.5)).foregroundStyle(recipe.badge == .yellow ? .fxWarning : Color.fxText3)
                     .lineLimit(3, reservesSpace: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -458,26 +535,26 @@ struct LibraryView: View {
         .buttonStyle(.plain)
         .overlay(alignment: .topLeading) {
             if isCustom {
-                Text("YOURS")
+                Text(L10n.tr("YOURS"))
                     .font(.fx(8, weight: .bold)).tracking(0.6)
                     .foregroundStyle(Color.fxAccent)
                     .padding(.vertical, 2).padding(.horizontal, 5)
-                    .background(Color.black.opacity(0.5), in: Capsule())
+                    .background(Color.fxPanel.opacity(0.96), in: Capsule())
                     .padding(8)
             }
         }
-        .help("\(recipe.note)\n\nTap to load this scene into Generate (edit the subject, then Generate or Add to queue).")
+        .help(L10n.tr("\(recipe.displayNote)\n\nTap to load this scene into Generate (edit the subject, then Generate or Add to queue)."))
         .overlay(alignment: .topTrailing) {
             HStack(spacing: 7) {
                 if editMode {
                     if isCustom {
                         overlayIcon("pencil", Color.fxText) { editorDraft = recipe }
-                            .help("Edit this card.")
+                            .help(L10n.tr("Edit this card."))
                         overlayIcon("trash.fill", Color.fxDanger) { confirmDeleteCustom = recipe }
-                            .help("Delete this card permanently.")
+                            .help(L10n.tr("Delete this card permanently."))
                     } else {
                         overlayIcon("trash.fill", Color.fxDanger) { confirmHideRecipe = recipe }
-                            .help("Hide this card (restorable).")
+                            .help(L10n.tr("Hide this card (restorable)."))
                     }
                 } else {
                     if recipe.featured {
@@ -485,31 +562,39 @@ struct LibraryView: View {
                     }
                     Button {
                         let n = vm.enqueueScene(recipe)
-                        queueNote = "Added “\(recipe.title)” — \(n) in queue"
+                        queueNote = addedNote(recipe, waiting: n)
                     } label: {
                         Image(systemName: "plus.circle.fill")
                             .font(.system(size: 16))
                             .foregroundStyle(Color.fxAccent)
-                            .background(Circle().fill(.black.opacity(0.45)).padding(2))
+                            .background(Circle().fill(Color.fxPanel.opacity(0.96)).padding(2))
                     }
                     .buttonStyle(.plain)
-                    .help("Add this scene to the queue without leaving — line up several, then Run all.")
+                    .help(L10n.tr("Add this scene to the queue without leaving — line up several, then Run all."))
                 }
             }
             .padding(10)
         }
         .contextMenu {
             if isCustom {
-                Button { editorDraft = recipe } label: { Label("Edit card", systemImage: "pencil") }
-                Button(role: .destructive) { confirmDeleteCustom = recipe } label: { Label("Delete card", systemImage: "trash") }
+                Button { editorDraft = recipe } label: { Label(L10n.tr("Edit card"), systemImage: "pencil") }
+                Button(role: .destructive) { confirmDeleteCustom = recipe } label: { Label(L10n.tr("Delete card"), systemImage: "trash") }
             } else {
                 Button {
                     let n = vm.enqueueScene(recipe)
-                    queueNote = "Added “\(recipe.title)” — \(n) in queue"
-                } label: { Label("Add to queue", systemImage: "plus") }
-                Button(role: .destructive) { confirmHideRecipe = recipe } label: { Label("Hide card", systemImage: "trash") }
+                    queueNote = addedNote(recipe, waiting: n)
+                } label: { Label(L10n.tr("Add to queue"), systemImage: "plus") }
+                Button(role: .destructive) { confirmHideRecipe = recipe } label: { Label(L10n.tr("Hide card"), systemImage: "trash") }
             }
         }
+    }
+
+    private func descriptionSource(for recipe: SceneRecipe) -> URL? {
+        // The full-resolution managed reference survives deletion of the originating result.
+        if let reference = recipe.managedReferenceIDs?.first {
+            return try? ManagedReferenceStore.url(for: reference)
+        }
+        return recipe.archivedGeneration?.imageURL
     }
 
     private func overlayIcon(_ system: String, _ color: Color, _ action: @escaping () -> Void) -> some View {
@@ -518,7 +603,7 @@ struct LibraryView: View {
                 .font(.system(size: 13))
                 .foregroundStyle(color)
                 .frame(width: 22, height: 22)
-                .background(Circle().fill(.black.opacity(0.5)))
+                .background(Circle().fill(Color.fxPanel.opacity(0.96)))
         }
         .buttonStyle(.plain)
     }
@@ -534,25 +619,25 @@ struct LibraryView: View {
                     title: "", subjectExample: "", chipIDs: [], note: "", badge: .green, featured: false)
     }
 
-    // ── Honesty panel ───────────────────────────────────────────────────────────
+    // MARK: Honesty panel
     private var honestyPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("What this app can't do — and what to use instead")
+            Text(L10n.tr("What this app can't do — and what to use instead"))
                 .font(.fx(14, weight: .bold)).foregroundStyle(Color.fxText)
-            Text("FLUX makes images, not assets. Here's where it falls short, honestly — so you don't waste a render.")
+            Text(L10n.tr("FLUX makes images, not assets. Here's where it falls short, honestly — so you don't waste a render."))
                 .font(.fx(11.5)).foregroundStyle(Color.fxText3)
             ForEach(PromptPresetLibrary.redPanel) { row in
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Image(systemName: "xmark.octagon.fill").fxIcon().foregroundStyle(Color.fxDanger)
-                        Text(row.trap).font(.fx(12.5, weight: .semibold)).foregroundStyle(Color.fxText)
+                        Text(L10n.catalogText(row.trap)).font(.fx(12.5, weight: .semibold)).foregroundStyle(Color.fxText)
                     }
                     if !row.who.isEmpty {
-                        Text(row.who).font(.fx(10.5)).foregroundStyle(Color.fxText3)
+                        Text(L10n.catalogText(row.who)).font(.fx(10.5)).foregroundStyle(Color.fxText3)
                     }
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: "arrow.turn.down.right").fxIcon().foregroundStyle(Color.fxOk)
-                        Text(row.reframe).font(.fx(11.5)).foregroundStyle(Color.fxText2)
+                        Text(L10n.catalogText(row.reframe)).font(.fx(11.5)).foregroundStyle(Color.fxText2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }

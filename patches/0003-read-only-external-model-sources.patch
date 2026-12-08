@@ -1,0 +1,125 @@
+diff --git a/Sources/Flux2Core/Loading/ModelDownloader.swift b/Sources/Flux2Core/Loading/ModelDownloader.swift
+index 34fe51c..14b72f7 100644
+--- a/Sources/Flux2Core/Loading/ModelDownloader.swift
++++ b/Sources/Flux2Core/Loading/ModelDownloader.swift
+@@ -8,6 +8,10 @@ public typealias Flux2DownloadProgressCallback = @Sendable (Double, String) -> V
+ 
+ /// Downloads Flux.2 models from HuggingFace Hub
+ public class Flux2ModelDownloader: @unchecked Sendable {
++    /// Configure once before model use. nil result = managed model; throw = external source
++    /// unavailable, with NO download/cache fallback. Returned sources are read-only.
++    nonisolated(unsafe) public static var externalModelResolver: (@Sendable (URL) throws -> URL?)?
++
+ 
+     /// HuggingFace token for gated models
+     private var hfToken: String?
+@@ -37,6 +41,9 @@ public class Flux2ModelDownloader: @unchecked Sendable {
+     public static func findModelPath(for component: ModelRegistry.ModelComponent) -> URL? {
+         // Check our local models directory
+         let localPath = ModelRegistry.localPath(for: component)
++        do {
++            if let external = try externalModelResolver?(localPath) { return external }
++        } catch { return nil }
+ 
+         // Check for config.json OR model_index.json (Klein models use the latter)
+         let hasConfig = FileManager.default.fileExists(atPath: localPath.appendingPathComponent("config.json").path)
+@@ -179,6 +186,9 @@ public class Flux2ModelDownloader: @unchecked Sendable {
+         _ component: ModelRegistry.ModelComponent,
+         progress: Flux2DownloadProgressCallback? = nil
+     ) async throws -> URL {
++        if let external = try Self.externalModelResolver?(ModelRegistry.localPath(for: component)) {
++            return external
++        }
+         // Check if already downloaded
+         if let existingPath = Self.findModelPath(for: component) {
+             let verification = Self.verifyModel(at: existingPath)
+@@ -372,6 +382,9 @@ public class Flux2ModelDownloader: @unchecked Sendable {
+ 
+     /// Delete a downloaded model
+     public static func delete(_ component: ModelRegistry.ModelComponent) throws {
++        if try externalModelResolver?(ModelRegistry.localPath(for: component)) != nil {
++            throw CocoaError(.fileWriteNoPermission)
++        }
+         guard let path = findModelPath(for: component) else {
+             return
+         }
+diff --git a/Sources/FluxTextEncoders/Loading/TextEncoderModelDownloader.swift b/Sources/FluxTextEncoders/Loading/TextEncoderModelDownloader.swift
+index 69e3b0b..a58ea38 100644
+--- a/Sources/FluxTextEncoders/Loading/TextEncoderModelDownloader.swift
++++ b/Sources/FluxTextEncoders/Loading/TextEncoderModelDownloader.swift
+@@ -11,6 +11,9 @@ public typealias TextEncoderDownloadProgressCallback = @Sendable (Double, String
+ 
+ /// Model downloader with HuggingFace Hub integration
+ public class TextEncoderModelDownloader {
++    /// Configure once before model use; throws block all download/cache fallback.
++    nonisolated(unsafe) public static var externalModelResolver: (@Sendable (URL) throws -> URL?)?
++
+ 
+     /// HuggingFace token for private/gated models
+     private var hfToken: String?
+@@ -291,6 +294,10 @@ public class TextEncoderModelDownloader {
+         _ model: Qwen3ModelInfo,
+         progress: TextEncoderDownloadProgressCallback? = nil
+     ) async throws -> URL {
++        if let external = try Self.externalModelResolver?(Self.hubDownloadDirectory.appendingPathComponent(model.repoId)) {
++            return external
++        }
++
+         // Check if already downloaded
+         if let existingPath = Self.findQwen3ModelPath(for: model) {
+             let verification = Self.verifyShardedModel(at: existingPath)
+@@ -345,6 +352,10 @@ public class TextEncoderModelDownloader {
+     /// Find a Qwen3 model path (checks Hub cache)
+     /// Verifies safetensors files are complete before returning path
+     public static func findQwen3ModelPath(for model: Qwen3ModelInfo) -> URL? {
++        do {
++            if let external = try externalModelResolver?(hubDownloadDirectory.appendingPathComponent(model.repoId)) { return external }
++        } catch { return nil }
++
+         // Check Hub download directory: {hubDownloadDirectory}/{org}/{repo}
+         var newPath = hubDownloadDirectory
+         for component in model.repoId.split(separator: "/") {
+@@ -396,6 +407,10 @@ public class TextEncoderModelDownloader {
+     /// Find a Qwen3 model path by variant
+     /// Verifies safetensors files are complete before returning path
+     public static func findQwen3ModelPath(for variant: Qwen3Variant) -> URL? {
++        do {
++            if let external = try externalModelResolver?(hubDownloadDirectory.appendingPathComponent(variant.repoId)) { return external }
++        } catch { return nil }
++
+         let repoId = variant.repoId
+ 
+         // Check Hub download directory: {hubDownloadDirectory}/{org}/{repo}
+@@ -572,6 +587,10 @@ public class TextEncoderModelDownloader {
+         _ model: Qwen35ModelInfo,
+         progress: TextEncoderDownloadProgressCallback? = nil
+     ) async throws -> URL {
++        if let external = try Self.externalModelResolver?(Self.hubDownloadDirectory.appendingPathComponent(model.repoId)) {
++            return external
++        }
++
+         if let existingPath = Self.findQwen35ModelPath(for: model) {
+             let verification = Self.verifyShardedModel(at: existingPath)
+             if verification.complete {
+@@ -611,6 +630,10 @@ public class TextEncoderModelDownloader {
+ 
+     /// Find a Qwen3.5 model path
+     public static func findQwen35ModelPath(for model: Qwen35ModelInfo) -> URL? {
++        do {
++            if let external = try externalModelResolver?(hubDownloadDirectory.appendingPathComponent(model.repoId)) { return external }
++        } catch { return nil }
++
+         var newPath = hubDownloadDirectory
+         for component in model.repoId.split(separator: "/") {
+             newPath = newPath.appendingPathComponent(String(component))
+@@ -624,6 +647,10 @@ public class TextEncoderModelDownloader {
+ 
+     /// Find a Qwen3.5 model path by variant
+     public static func findQwen35ModelPath(for variant: Qwen35Variant) -> URL? {
++        do {
++            if let external = try externalModelResolver?(hubDownloadDirectory.appendingPathComponent(variant.repoId)) { return external }
++        } catch { return nil }
++
+         var newPath = hubDownloadDirectory
+         for component in variant.repoId.split(separator: "/") {
+             newPath = newPath.appendingPathComponent(String(component))

@@ -1,0 +1,771 @@
+diff --git a/Sources/Flux2Core/LoRA/LoRAValidation.swift b/Sources/Flux2Core/LoRA/LoRAValidation.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/Flux2Core/LoRA/LoRAValidation.swift
+@@ -0,0 +1,158 @@
++// Structural LoRA validation shared by discovery and the runtime loader.
++import Foundation
++import CoreFoundation
++
++public enum LoRAValidation {
++    public struct Failure: LocalizedError {
++        public let reason: String
++        public var errorDescription: String? { "Invalid LoRA: " + reason }
++        public init(_ reason: String) { self.reason = reason }
++    }
++    public struct Pair: Sendable {
++        public let path: String
++        public let aKey: String
++        public let bKey: String
++        public let aShape: [Int]
++        public let bShape: [Int]
++    }
++    public static func validStrength(_ value: Float) -> Bool { value.isFinite && (0...1.5).contains(value) }
++    public static func metadataScale(_ metadata: [String: String]) throws -> Float {
++        guard metadata["lora_alpha"] != nil || metadata["lora_rank"] != nil else { return 1 }
++        guard let a = metadata["lora_alpha"].flatMap(Float.init), a.isFinite, a >= 0,
++              let r = metadata["lora_rank"].flatMap(Float.init), r.isFinite, r > 0, r.rounded() == r,
++              (a / r).isFinite else { throw Failure("alpha/rank must be finite; rank must be a positive integer") }
++        return a / r
++    }
++    public static func strippedPath(_ path: String) -> String {
++        var p = path
++        for prefix in ["base_model.model.", "transformer.", "diffusion_model."] where p.hasPrefix(prefix) {
++            p = String(p.dropFirst(prefix.count))
++        }
++        return p
++    }
++    /// A canonical engine module path. Unknown layers are rejected instead of silently skipped.
++    /// BFL QKV is represented as a combined pseudo-module and split by the loader.
++    public static func canonicalPath(_ raw: String) throws -> String {
++        let p = strippedPath(raw)
++        let direct: [String: String] = [
++            "img_in":"xEmbedder", "x_embedder":"xEmbedder", "txt_in":"contextEmbedder", "context_embedder":"contextEmbedder",
++            "final_layer.linear":"projOut", "proj_out":"projOut", "final_layer.adaLN_modulation.1":"normOut.linear", "norm_out.linear":"normOut.linear",
++            "time_in.in_layer":"timeGuidanceEmbed.timestepEmbedder.linear1", "time_in.out_layer":"timeGuidanceEmbed.timestepEmbedder.linear2",
++            "double_stream_modulation_img.lin":"doubleStreamModulationImg.linear", "double_stream_modulation_img.linear":"doubleStreamModulationImg.linear",
++            "double_stream_modulation_txt.lin":"doubleStreamModulationTxt.linear", "double_stream_modulation_txt.linear":"doubleStreamModulationTxt.linear",
++            "single_stream_modulation.lin":"singleStreamModulation.linear", "single_stream_modulation.linear":"singleStreamModulation.linear"]
++        if let mapped = direct[p] { return mapped }
++        if Set(direct.values).contains(p) { return p }
++        for prefix in ["time_guidance_embed.", "time_text_embed."] where p.hasPrefix(prefix) {
++            let tail = String(p.dropFirst(prefix.count))
++            if tail == "timestep_embedder.linear_1" { return "timeGuidanceEmbed.timestepEmbedder.linear1" }
++            if tail == "timestep_embedder.linear_2" { return "timeGuidanceEmbed.timestepEmbedder.linear2" }
++        }
++        let parts = p.split(separator: ".", omittingEmptySubsequences: false)
++        guard parts.count >= 3, let index = Int(parts[1]), index >= 0, String(index) == parts[1] else {
++            throw Failure("unsupported target layer \(p)")
++        }
++        let kind = String(parts[0]), tail = parts.dropFirst(2).joined(separator: ".")
++        let double: [String:String] = [
++            "attn.to_q":"attn.toQ", "attn.to_k":"attn.toK", "attn.to_v":"attn.toV", "attn.to_out.0":"attn.toOut", "attn.to_out":"attn.toOut",
++            "attn.add_q_proj":"attn.addQProj", "attn.add_k_proj":"attn.addKProj", "attn.add_v_proj":"attn.addVProj", "attn.to_add_out":"attn.toAddOut",
++            "img_attn.qkv":"imgQKV", "txt_attn.qkv":"txtQKV", "img_attn.proj":"attn.toOut", "txt_attn.proj":"attn.toAddOut",
++            "img_mlp.0":"ff.activation.proj", "img_mlp.2":"ff.linearOut", "txt_mlp.0":"ffContext.activation.proj", "txt_mlp.2":"ffContext.linearOut",
++            "ff.linear_in":"ff.activation.proj", "ff.activation.proj":"ff.activation.proj", "ff.linear_out":"ff.linearOut",
++            "ff_context.linear_in":"ffContext.activation.proj", "ff_context.activation.proj":"ffContext.activation.proj", "ff_context.linear_out":"ffContext.linearOut"]
++        let single = ["linear1":"attn.toQkvMlp", "linear2":"attn.toOut", "attn.to_qkv_mlp":"attn.toQkvMlp", "attn.to_qkv_mlp_proj":"attn.toQkvMlp", "attn.to_out":"attn.toOut", "attn.to_out.0":"attn.toOut"]
++        if ["double_blocks", "transformer_blocks", "transformerBlocks"].contains(kind),
++           let mapped = double[tail] ?? (Set(double.values).contains(tail) ? tail : nil) { return "transformerBlocks.\(index).\(mapped)" }
++        if ["single_blocks", "single_transformer_blocks", "singleTransformerBlocks"].contains(kind),
++           let mapped = single[tail] ?? (Set(single.values).contains(tail) ? tail : nil) { return "singleTransformerBlocks.\(index).\(mapped)" }
++        throw Failure("unsupported target layer \(p)")
++    }
++    public static func pairs(shapes: [String: [Int]]) throws -> [Pair] {
++        var halves: [String: (a: String?, b: String?)] = [:]
++        for key in shapes.keys.sorted() {
++            let isA = key.hasSuffix(".lora_A.weight"), isB = key.hasSuffix(".lora_B.weight")
++            guard isA || isB else { throw Failure("unsupported tensor \(key)") }
++            let path = try canonicalPath(String(key.dropLast(".lora_A.weight".count)))
++            var pair = halves[path] ?? (nil, nil)
++            guard isA ? pair.a == nil : pair.b == nil else { throw Failure("duplicate target \(path)") }
++            if isA { pair.a = key } else { pair.b = key }
++            halves[path] = pair
++        }
++        guard !halves.isEmpty else { throw Failure("no LoRA weight pairs") }
++        var targets = Set<String>()
++        return try halves.keys.sorted().map { path in
++            guard let keys = halves[path], let a = keys.a, let b = keys.b,
++                  let sa = shapes[a], let sb = shapes[b] else { throw Failure("missing A/B pair for \(path)") }
++            guard sa.count == 2, sb.count == 2, sa.allSatisfy({ $0 > 0 }), sb.allSatisfy({ $0 > 0 }), sa[0] == sb[1] else { throw Failure("invalid A/B shapes at \(path)") }
++            let combined = path.hasSuffix(".imgQKV") || path.hasSuffix(".txtQKV")
++            if combined && sb[0] % 3 != 0 { throw Failure("QKV output is not divisible by three at \(path)") }
++            let mapped = expandedPaths(path)
++            for target in mapped where !targets.insert(target).inserted { throw Failure("duplicate target \(target)") }
++            return Pair(path: path, aKey: a, bKey: b, aShape: sa, bShape: sb)
++        }
++    }
++    public static func expandedPaths(_ path: String) -> [String] {
++        if path.hasSuffix(".imgQKV") { return ["toQ", "toK", "toV"].map { String(path.dropLast("imgQKV".count)) + "attn." + $0 } }
++        if path.hasSuffix(".txtQKV") { return ["addQProj", "addKProj", "addVProj"].map { String(path.dropLast("txtQKV".count)) + "attn." + $0 } }
++        return [path]
++    }
++    /// Exact supported architecture geometry, including adapters which train only a subset.
++    public static func matchesKlein(_ pairs: [Pair], is9B: Bool) -> Bool {
++        let d = is9B ? 4096 : 3072
++        func shape(_ path: String) -> [Int]? {
++            switch path {
++            case "xEmbedder": return [d,128]
++            case "contextEmbedder": return [d,is9B ? 12288 : 7680]
++            case "projOut": return [128,d]
++            case "normOut.linear": return [2*d,d]
++            case "timeGuidanceEmbed.timestepEmbedder.linear1": return [d,256]
++            case "timeGuidanceEmbed.timestepEmbedder.linear2": return [d,d]
++            case "doubleStreamModulationImg.linear", "doubleStreamModulationTxt.linear": return [6*d,d]
++            case "singleStreamModulation.linear": return [3*d,d]
++            default: break
++            }
++            let parts = path.split(separator: ".")
++            guard parts.count >= 3, let index = Int(parts[1]) else { return nil }
++            let tail = parts.dropFirst(2).joined(separator: ".")
++            if parts[0] == "transformerBlocks", index < (is9B ? 8 : 5) {
++                switch tail {
++                case "imgQKV", "txtQKV": return [3*d,d]
++                case "ff.activation.proj", "ffContext.activation.proj": return [6*d,d]
++                case "ff.linearOut", "ffContext.linearOut": return [d,3*d]
++                default: return [d,d]
++                }
++            }
++            if parts[0] == "singleTransformerBlocks", index < (is9B ? 24 : 20) { return tail == "attn.toQkvMlp" ? [9*d,d] : [d,4*d] }
++            return nil
++        }
++        return !pairs.isEmpty && pairs.allSatisfy { shape($0.path) == [$0.bShape[0], $0.aShape[1]] }
++    }
++    /// Header gate checks all pairs, dtypes and contiguous payload ranges without loading tensors.
++    public static func headerPairs(_ json: [String: Any], dataLength: UInt64? = nil) throws -> [Pair] {
++        if let raw = json["__metadata__"], !(raw is NSNull) {
++            guard let meta = raw as? [String:String] else { throw Failure("metadata must contain strings") }
++            _ = try metadataScale(meta)
++        }
++        func integer(_ value: Any) -> Int? {
++            guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue >= 0,
++                  n.doubleValue < Double(Int.max), n.doubleValue.rounded() == n.doubleValue else { return nil }
++            return n.intValue
++        }
++        var shapes: [String:[Int]] = [:], ranges: [(Int,Int)] = []
++        for (key, value) in json where key != "__metadata__" {
++            guard let obj = value as? [String:Any], let dtype = obj["dtype"] as? String,
++                  let width = ["F16":2, "BF16":2, "F32":4][dtype], let rawShape = obj["shape"] as? [Any],
++                  let rawRange = obj["data_offsets"] as? [Any], rawRange.count == 2 else { throw Failure("invalid tensor header at \(key)") }
++            let shape = rawShape.compactMap(integer), range = rawRange.compactMap(integer)
++            guard shape.count == rawShape.count, shape.count == 2, shape.allSatisfy({ $0 > 0 }), range.count == 2, range[1] >= range[0] else { throw Failure("invalid shape/range at \(key)") }
++            var bytes = width
++            for dim in shape { let result = bytes.multipliedReportingOverflow(by: dim); guard !result.overflow else { throw Failure("tensor size overflow") }; bytes = result.partialValue }
++            guard range[1] - range[0] == bytes else { throw Failure("tensor length mismatch at \(key)") }
++            shapes[key] = shape; ranges.append((range[0],range[1]))
++        }
++        var end = 0
++        for range in ranges.sorted(by: { $0.0 < $1.0 }) { guard range.0 == end else { throw Failure("overlapping or non-contiguous tensor ranges") }; end = range.1 }
++        if let dataLength, UInt64(end) != dataLength { throw Failure("tensor payload length mismatch") }
++        return try pairs(shapes: shapes)
++    }
++}
+diff --git a/Sources/Flux2Core/LoRA/LoRALoader.swift b/Sources/Flux2Core/LoRA/LoRALoader.swift
+--- a/Sources/Flux2Core/LoRA/LoRALoader.swift
++++ b/Sources/Flux2Core/LoRA/LoRALoader.swift
+@@ -49,6 +49,11 @@
+ 
+     /// Load LoRA weights from file
+     public func load() throws {
++        weights.removeAll()
++        info = nil
++        guard LoRAValidation.validStrength(config.effectiveScale) else {
++            throw LoRAValidation.Failure("strength must be finite and between 0 and 1.5")
++        }
+         let path = config.filePath
+ 
+         guard FileManager.default.fileExists(atPath: path) else {
+@@ -61,7 +66,7 @@
+         let (rawWeights, metadata) = try loadArraysAndMetadata(url: URL(fileURLWithPath: path))
+         
+         // Parse metadata for alpha/rank if available
+-        parseMetadata(metadata)
++        try parseMetadata(metadata)
+ 
+         Flux2Debug.log("[LoRA] Loaded \(rawWeights.count) tensors")
+ 
+@@ -71,392 +76,38 @@
+         Flux2Debug.log("[LoRA] Mapped \(weights.count) layer pairs")
+     }
+     
+-    /// Parse metadata to extract LoRA scale factor (alpha/rank)
+-    private func parseMetadata(_ metadata: [String: String]) {
+-        // Try to extract alpha and rank from metadata
+-        if let alphaStr = metadata["lora_alpha"], let rankStr = metadata["lora_rank"],
+-           let alpha = Float(alphaStr), let rank = Float(rankStr), rank > 0 {
+-            metadataScale = alpha / rank
+-            Flux2Debug.log("[LoRA] Found metadata: alpha=\(alpha), rank=\(rank), computed scale=\(metadataScale)")
+-        } else {
+-            // Default to 1.0 if no metadata
+-            metadataScale = 1.0
+-            Flux2Debug.verbose("[LoRA] No alpha/rank metadata found, using default scale=1.0")
+-        }
+-        
+-        // Log other useful metadata
+-        if let format = metadata["format"] {
+-            Flux2Debug.verbose("[LoRA] Format: \(format)")
+-        }
+-        if let software = metadata["software"] {
+-            Flux2Debug.verbose("[LoRA] Created with: \(software)")
++    private func parseMetadata(_ metadata: [String: String]) throws {
++        metadataScale = try LoRAValidation.metadataScale(metadata)
++        guard (config.effectiveScale * metadataScale).isFinite else {
++            throw LoRAValidation.Failure("effective strength overflow")
+         }
+     }
+ 
+-    /// Detect if LoRA uses Diffusers format (vs BFL format)
+-    private func isDiffusersFormat(_ keys: [String]) -> Bool {
+-        // Diffusers format uses "transformer.transformer_blocks" or "transformer.single_transformer_blocks"
+-        // BFL format uses "double_blocks" or "single_blocks" directly
+-        return keys.contains { $0.contains("transformer_blocks") || $0.contains("single_transformer_blocks") }
+-    }
+-
+-    /// Parse raw weights and map to our layer naming scheme
+     private func parseAndMapWeights(_ rawWeights: [String: MLXArray]) throws {
+-        // Group weights by layer (strip lora_A/lora_B suffix)
+-        var layerGroups: [String: (loraA: MLXArray?, loraB: MLXArray?)] = [:]
+-
+-        for (key, value) in rawWeights {
+-            // Skip metadata keys
+-            if key.hasPrefix("__") { continue }
+-
+-            // Extract base layer path
+-            // Format: base_model.model.{layer_path}.lora_A.weight
+-            //      or base_model.model.{layer_path}.lora_B.weight
+-            //      or transformer.{layer_path}.lora_A.weight (Diffusers format)
+-            let basePath: String
+-            let isLoraA: Bool
+-
+-            if key.hasSuffix(".lora_A.weight") {
+-                basePath = String(key.dropLast(".lora_A.weight".count))
+-                isLoraA = true
+-            } else if key.hasSuffix(".lora_B.weight") {
+-                basePath = String(key.dropLast(".lora_B.weight".count))
+-                isLoraA = false
+-            } else {
+-                Flux2Debug.verbose("[LoRA] Skipping non-LoRA key: \(key)")
+-                continue
++        let pairs = try LoRAValidation.pairs(shapes: rawWeights.mapValues(\.shape))
++        var mapped: [String: LoRAWeightPair] = [:]
++        var totalParams = 0
++        for pair in pairs {
++            let a = rawWeights[pair.aKey]!, b = rawWeights[pair.bKey]!
++            guard [.float16, .bfloat16, .float32].contains(a.dtype), [.float16, .bfloat16, .float32].contains(b.dtype) else {
++                throw LoRAValidation.Failure("LoRA tensors must be floating point")
+             }
+-
+-            // Strip common prefixes
+-            var layerPath = basePath
+-            if layerPath.hasPrefix("base_model.model.") {
+-                layerPath = String(layerPath.dropFirst("base_model.model.".count))
++            // Evaluate only the adapter arrays. NaN/Inf cannot be allowed to poison base weights.
++            guard all(isFinite(a, stream: .cpu), stream: .cpu).item(Bool.self), all(isFinite(b, stream: .cpu), stream: .cpu).item(Bool.self) else {
++                throw LoRAValidation.Failure("non-finite tensor values at \(pair.path)")
+             }
+-            if layerPath.hasPrefix("transformer.") {
+-                layerPath = String(layerPath.dropFirst("transformer.".count))
+-            }
+-            if layerPath.hasPrefix("diffusion_model.") {
+-                layerPath = String(layerPath.dropFirst("diffusion_model.".count))
+-            }
+-
+-            if layerGroups[layerPath] == nil {
+-                layerGroups[layerPath] = (nil, nil)
+-            }
+-
+-            if isLoraA {
+-                layerGroups[layerPath]?.loraA = value
+-            } else {
+-                layerGroups[layerPath]?.loraB = value
++            let paths = LoRAValidation.expandedPaths(pair.path)
++            for (index, path) in paths.enumerated() {
++                let part = paths.count == 1 ? b : b[(index * (b.shape[0] / 3))..<((index + 1) * (b.shape[0] / 3)), 0...]
++                mapped[path] = LoRAWeightPair(loraA: MLXArrayWrapper(a), loraB: MLXArrayWrapper(part))
++                totalParams += a.size + part.size
+             }
+         }
+-
+-        // Detect format
+-        let isDiffusers = isDiffusersFormat(Array(layerGroups.keys))
+-        Flux2Debug.log("[LoRA] Detected format: \(isDiffusers ? "Diffusers" : "BFL")")
+-
+-        // Convert to weight pairs and map to our naming scheme
+-        var rank: Int = 0
+-        var totalParams = 0
+-
+-        for (rawPath, pair) in layerGroups {
+-            guard let loraA = pair.loraA, let loraB = pair.loraB else {
+-                Flux2Debug.log("[LoRA] Warning: Missing pair for \(rawPath)")
+-                continue
+-            }
+-
+-            // Get rank from first pair
+-            if rank == 0 {
+-                rank = loraA.shape[0]
+-                Flux2Debug.log("[LoRA] Detected rank: \(rank)")
+-                Flux2Debug.log("[LoRA] loraA dtype: \(loraA.dtype), loraB dtype: \(loraB.dtype)")
+-            }
+-
+-            if isDiffusers {
+-                // Diffusers format: direct 1:1 mapping with name conversion
+-                let swiftPath = mapDiffusersPathToSwiftPath(rawPath)
+-                weights[swiftPath] = LoRAWeightPair(
+-                    loraA: MLXArrayWrapper(loraA),
+-                    loraB: MLXArrayWrapper(loraB)
+-                )
+-                totalParams += loraA.size + loraB.size
+-            } else {
+-                // BFL format: may need QKV splitting
+-                if isCombinedQKVLayer(rawPath) {
+-                    let splitPairs = splitQKVLoRA(bflPath: rawPath, loraA: loraA, loraB: loraB)
+-                    for (swiftPath, splitLoraA, splitLoraB) in splitPairs {
+-                        weights[swiftPath] = LoRAWeightPair(
+-                            loraA: MLXArrayWrapper(splitLoraA),
+-                            loraB: MLXArrayWrapper(splitLoraB)
+-                        )
+-                        totalParams += splitLoraA.size + splitLoraB.size
+-                    }
+-                } else {
+-                    let swiftPath = mapBFLPathToSwiftPath(rawPath)
+-                    weights[swiftPath] = LoRAWeightPair(
+-                        loraA: MLXArrayWrapper(loraA),
+-                        loraB: MLXArrayWrapper(loraB)
+-                    )
+-                    totalParams += loraA.size + loraB.size
+-                }
+-            }
+-        }
+-
+-        // Detect target model based on layer structure
+-        let targetModel = detectTargetModel(layerGroups.keys.map { $0 })
+-
+-        info = LoRAInfo(
+-            numLayers: weights.count,
+-            rank: rank,
+-            numParameters: totalParams,
+-            targetModel: targetModel
+-        )
+-
+-        Flux2Debug.log("[LoRA] Info: \(weights.count) layers, rank=\(rank), params=\(totalParams), target=\(targetModel.rawValue)")
+-    }
+-
+-    /// Check if a layer path refers to a combined QKV projection
+-    private func isCombinedQKVLayer(_ bflPath: String) -> Bool {
+-        return bflPath.contains(".img_attn.qkv") || bflPath.contains(".txt_attn.qkv")
+-    }
+-
+-    /// Split combined QKV LoRA weights into separate Q, K, V parts
+-    /// The loraB output dimension is 3x the individual projection dimension
+-    private func splitQKVLoRA(bflPath: String, loraA: MLXArray, loraB: MLXArray) -> [(String, MLXArray, MLXArray)] {
+-        let blockIdx = extractBlockIndex(from: bflPath, prefix: "double_blocks.")
+-
+-        // loraB shape: [3*innerDim, rank] - split along first axis
+-        let totalOutputDim = loraB.shape[0]
+-        let singleDim = totalOutputDim / 3
+-
+-        // Split loraB into Q, K, V parts
+-        let loraBQ = loraB[0..<singleDim, 0...]
+-        let loraBK = loraB[singleDim..<(singleDim * 2), 0...]
+-        let loraBV = loraB[(singleDim * 2)..., 0...]
+-
+-        // loraA is shared for Q, K, V
+-        if bflPath.contains(".img_attn.qkv") {
+-            return [
+-                ("transformerBlocks.\(blockIdx).attn.toQ", loraA, loraBQ),
+-                ("transformerBlocks.\(blockIdx).attn.toK", loraA, loraBK),
+-                ("transformerBlocks.\(blockIdx).attn.toV", loraA, loraBV)
+-            ]
+-        } else {
+-            // txt_attn.qkv
+-            return [
+-                ("transformerBlocks.\(blockIdx).attn.addQProj", loraA, loraBQ),
+-                ("transformerBlocks.\(blockIdx).attn.addKProj", loraA, loraBK),
+-                ("transformerBlocks.\(blockIdx).attn.addVProj", loraA, loraBV)
+-            ]
+-        }
+-    }
+-
+-    /// Map Diffusers format layer path to Swift module path
+-    /// Diffusers uses names like:
+-    ///   - single_transformer_blocks.X.attn.to_qkv_mlp_proj → singleTransformerBlocks.X.attn.toQkvMlp
+-    ///   - transformer_blocks.X.attn.to_q → transformerBlocks.X.attn.toQ
+-    ///   - transformer_blocks.X.attn.add_q_proj → transformerBlocks.X.attn.addQProj
+-    private func mapDiffusersPathToSwiftPath(_ diffusersPath: String) -> String {
+-        var path = diffusersPath
+-
+-        // Map block names
+-        path = path.replacingOccurrences(of: "single_transformer_blocks.", with: "singleTransformerBlocks.")
+-        path = path.replacingOccurrences(of: "transformer_blocks.", with: "transformerBlocks.")
+-
+-        // Map attention projections (single blocks)
+-        path = path.replacingOccurrences(of: ".attn.to_qkv_mlp_proj", with: ".attn.toQkvMlp")
+-        path = path.replacingOccurrences(of: ".attn.to_qkv_mlp", with: ".attn.toQkvMlp")
+-        // Note: Single blocks use ".attn.to_out" without .0
+-        // Double blocks use ".attn.to_out.0" with .0
+-        path = path.replacingOccurrences(of: ".attn.to_out.0", with: ".attn.toOut")  // Double blocks first (more specific)
+-        path = path.replacingOccurrences(of: ".attn.to_out", with: ".attn.toOut")    // Single blocks (fallback)
+-
+-        // Map attention projections (double blocks - image)
+-        path = path.replacingOccurrences(of: ".attn.to_q", with: ".attn.toQ")
+-        path = path.replacingOccurrences(of: ".attn.to_k", with: ".attn.toK")
+-        path = path.replacingOccurrences(of: ".attn.to_v", with: ".attn.toV")
+-        // Note: ".attn.to_out.0" becomes ".attn.toOut" (the .0 is already stripped)
+-
+-        // Map attention projections (double blocks - text/context)
+-        path = path.replacingOccurrences(of: ".attn.add_q_proj", with: ".attn.addQProj")
+-        path = path.replacingOccurrences(of: ".attn.add_k_proj", with: ".attn.addKProj")
+-        path = path.replacingOccurrences(of: ".attn.add_v_proj", with: ".attn.addVProj")
+-        path = path.replacingOccurrences(of: ".attn.to_add_out", with: ".attn.toAddOut")
+-
+-        // Map FFN layers (trained LoRA uses snake_case, Swift uses camelCase)
+-        // Note: Order matters - map linear_out before ff_context to handle both
+-        path = path.replacingOccurrences(of: ".linear_out", with: ".linearOut")
+-        path = path.replacingOccurrences(of: ".ff_context.", with: ".ffContext.")
+-
+-        // Map time/guidance embeddings
+-        path = path.replacingOccurrences(of: "time_guidance_embed.", with: "timeGuidanceEmbed.")
+-        path = path.replacingOccurrences(of: "time_text_embed.", with: "timeGuidanceEmbed.")
+-        path = path.replacingOccurrences(of: "timestep_embedder.", with: "timestepEmbedder.")
+-        path = path.replacingOccurrences(of: "guidance_embedder.", with: "guidanceEmbedder.")
+-        path = path.replacingOccurrences(of: ".linear_1", with: ".linear1")
+-        path = path.replacingOccurrences(of: ".linear_2", with: ".linear2")
+-
+-        // Map modulation layers
+-        path = path.replacingOccurrences(of: "double_stream_modulation_img.", with: "doubleStreamModulationImg.")
+-        path = path.replacingOccurrences(of: "double_stream_modulation_txt.", with: "doubleStreamModulationTxt.")
+-        path = path.replacingOccurrences(of: "single_stream_modulation.", with: "singleStreamModulation.")
+-
+-        // Map embedders (Diffusers format)
+-        path = path.replacingOccurrences(of: "x_embedder", with: "xEmbedder")
+-        path = path.replacingOccurrences(of: "context_embedder", with: "contextEmbedder")
+-
+-        if path == "img_in" {
+-            return "xEmbedder"
+-        }
+-        if path == "txt_in" {
+-            return "contextEmbedder"
+-        }
+-
+-        // Map final layer (BFL format)
+-        if path == "final_layer.linear" {
+-            return "projOut"
+-        }
+-
+-        // Map time embeddings (BFL format)
+-        if path == "time_in.in_layer" {
+-            return "timeGuidanceEmbed.timestepEmbedder.linear1"
+-        }
+-        if path == "time_in.out_layer" {
+-            return "timeGuidanceEmbed.timestepEmbedder.linear2"
+-        }
+-
+-        // Map modulation .lin to .linear (only at the end of path)
+-        // BFL uses .lin, Swift uses .linear for modulation layers
+-        if path.hasSuffix(".lin") {
+-            path = String(path.dropLast(4)) + ".linear"
+-        }
+-
+-        // Map output (Diffusers format)
+-        path = path.replacingOccurrences(of: "norm_out.", with: "normOut.")
+-        path = path.replacingOccurrences(of: "proj_out", with: "projOut")
+-
+-        return path
+-    }
+-
+-    /// Map BFL layer path to Swift module path
+-    /// Note: Combined QKV layers (.img_attn.qkv, .txt_attn.qkv) are handled
+-    /// separately by splitQKVLoRA() and should not reach this function.
+-    private func mapBFLPathToSwiftPath(_ bflPath: String) -> String {
+-        // Double block layers (attention + MLP)
+-        if bflPath.contains("double_blocks.") {
+-            let blockIdx = extractBlockIndex(from: bflPath, prefix: "double_blocks.")
+-
+-            // Attention output projections
+-            if bflPath.contains(".img_attn.proj") {
+-                return "transformerBlocks.\(blockIdx).attn.toOut"
+-            } else if bflPath.contains(".txt_attn.proj") {
+-                return "transformerBlocks.\(blockIdx).attn.toAddOut"
+-            }
+-            // Note: .img_attn.qkv and .txt_attn.qkv are split into Q/K/V in splitQKVLoRA()
+-
+-            // MLP/FFN layers (image stream)
+-            // BFL: img_mlp.0 is the gated linear (SwiGLU proj), img_mlp.2 is the output linear
+-            if bflPath.contains(".img_mlp.0") {
+-                return "transformerBlocks.\(blockIdx).ff.activation.proj"
+-            } else if bflPath.contains(".img_mlp.2") {
+-                return "transformerBlocks.\(blockIdx).ff.linearOut"
+-            }
+-
+-            // MLP/FFN layers (text/context stream)
+-            if bflPath.contains(".txt_mlp.0") {
+-                return "transformerBlocks.\(blockIdx).ffContext.activation.proj"
+-            } else if bflPath.contains(".txt_mlp.2") {
+-                return "transformerBlocks.\(blockIdx).ffContext.linearOut"
+-            }
+-        }
+-
+-        // Single block linear layers
+-        if bflPath.contains("single_blocks.") {
+-            let blockIdx = extractBlockIndex(from: bflPath, prefix: "single_blocks.")
+-
+-            if bflPath.contains(".linear1") {
+-                return "singleTransformerBlocks.\(blockIdx).attn.toQkvMlp"
+-            } else if bflPath.contains(".linear2") {
+-                return "singleTransformerBlocks.\(blockIdx).attn.toOut"
+-            }
+-        }
+-
+-        // Modulation layers
+-        if bflPath.contains("double_stream_modulation_img") {
+-            return "doubleStreamModulationImg.linear"
+-        } else if bflPath.contains("double_stream_modulation_txt") {
+-            return "doubleStreamModulationTxt.linear"
+-        } else if bflPath.contains("single_stream_modulation") {
+-            return "singleStreamModulation.linear"
+-        }
+-
+-        // Input/output layers
+-        if bflPath == "img_in" {
+-            return "xEmbedder"
+-        } else if bflPath == "txt_in" {
+-            return "contextEmbedder"
+-        } else if bflPath == "final_layer.linear" {
+-            return "projOut"
+-        }
+-
+-        // Time embeddings
+-        if bflPath.contains("time_in.in_layer") {
+-            return "timeGuidanceEmbed.timestepEmbedder.inLayer"
+-        } else if bflPath.contains("time_in.out_layer") {
+-            return "timeGuidanceEmbed.timestepEmbedder.outLayer"
+-        }
+-
+-        // Return original path if no mapping found
+-        Flux2Debug.verbose("[LoRA] No mapping for: \(bflPath)")
+-        return bflPath
+-    }
+-
+-    /// Extract block index from layer path
+-    private func extractBlockIndex(from path: String, prefix: String) -> Int {
+-        guard let startRange = path.range(of: prefix) else { return 0 }
+-        let afterPrefix = path[startRange.upperBound...]
+-        let indexStr = afterPrefix.prefix(while: { $0.isNumber })
+-        return Int(indexStr) ?? 0
+-    }
+-
+-    /// Detect target model based on layer structure
+-    private func detectTargetModel(_ layers: [String]) -> LoRAInfo.TargetModel {
+-        // Count double and single blocks (support both BFL and Diffusers formats)
+-        var doubleBlocks = Set<Int>()
+-        var singleBlocks = Set<Int>()
+-
+-        for path in layers {
+-            // BFL format: double_blocks.X, single_blocks.X
+-            if path.hasPrefix("double_blocks.") {
+-                doubleBlocks.insert(extractBlockIndex(from: path, prefix: "double_blocks."))
+-            } else if path.hasPrefix("single_blocks.") {
+-                singleBlocks.insert(extractBlockIndex(from: path, prefix: "single_blocks."))
+-            }
+-            // Diffusers format: transformer_blocks.X, single_transformer_blocks.X
+-            else if path.hasPrefix("transformer_blocks.") {
+-                doubleBlocks.insert(extractBlockIndex(from: path, prefix: "transformer_blocks."))
+-            } else if path.hasPrefix("single_transformer_blocks.") {
+-                singleBlocks.insert(extractBlockIndex(from: path, prefix: "single_transformer_blocks."))
+-            }
+-        }
+-
+-        let maxDouble = doubleBlocks.max() ?? 0
+-        let maxSingle = singleBlocks.max() ?? 0
+-
+-        Flux2Debug.log("[LoRA] Detected structure: \(maxDouble + 1) double blocks, \(maxSingle + 1) single blocks")
+-
+-        // Klein 4B: 5 double, 20 single
+-        // Klein 9B: 8 double, 24 single
+-        // Dev: 8 double, 48 single
+-
+-        if maxDouble == 4 && maxSingle == 19 {
+-            return .klein4B
+-        } else if maxDouble == 7 && maxSingle == 23 {
+-            return .klein9B
+-        } else if maxDouble == 7 && maxSingle == 47 {
+-            return .dev
+-        }
+-
+-        return .unknown
++        guard !mapped.isEmpty else { throw LoRAValidation.Failure("no applicable LoRA layers") }
++        let target: LoRAInfo.TargetModel = LoRAValidation.matchesKlein(pairs, is9B: false) ? .klein4B
++            : (LoRAValidation.matchesKlein(pairs, is9B: true) ? .klein9B : .unknown)
++        weights = mapped
++        info = LoRAInfo(numLayers: mapped.count, rank: pairs[0].aShape[0], numParameters: totalParams, targetModel: target)
+     }
+ 
+     /// Get LoRA weight pair for a specific layer
+diff --git a/Sources/Flux2Core/LoRA/LoRAAdapter.swift b/Sources/Flux2Core/LoRA/LoRAAdapter.swift
+--- a/Sources/Flux2Core/LoRA/LoRAAdapter.swift
++++ b/Sources/Flux2Core/LoRA/LoRAAdapter.swift
+@@ -216,6 +216,13 @@
+         Flux2Debug.log("[LoRA] Total memory freed after fusion: ~\(String(format: "%.1f", totalFreed)) MB")
+     }
+ 
++    /// A newly loaded base transformer needs the original deltas again. Fusion frees their
++    /// tensors, but retains each configuration so a later reload cannot become a no-op.
++    public func reloadClearedWeights() throws {
++        for loader in loaders where !loader.hasWeightsInMemory { try loader.load() }
++        rebuildMappings()
++    }
++
+     /// Whether any loaders still have weights in memory
+     public var hasWeightsInMemory: Bool {
+         loaders.contains { $0.hasWeightsInMemory }
+diff --git a/Sources/Flux2Core/Loading/WeightLoader.swift b/Sources/Flux2Core/Loading/WeightLoader.swift
+--- a/Sources/Flux2Core/Loading/WeightLoader.swift
++++ b/Sources/Flux2Core/Loading/WeightLoader.swift
+@@ -719,7 +719,7 @@
+     public static func mergeLoRAWeights(
+         from loraManager: LoRAManager,
+         into model: Flux2Transformer2DModel
+-    ) {
++    ) throws -> Int {
+         // Get flattened model parameters
+         let flattenedArray = model.parameters().flattened()
+         var flatParameters: [String: MLXArray] = [:]
+@@ -740,8 +740,27 @@
+             Flux2Debug.log("[LoRA] Detected QuantizedLinear model — will use dequant→merge→requant path")
+         }
+ 
++        // Preflight the entire adapter set before the first base-weight mutation.
++        // The quantized storage shape is packed; recover its logical input dimension.
++        let paths = loraManager.loadedLayerPaths
++        guard !paths.isEmpty else { throw LoRAValidation.Failure("no applicable LoRA layers") }
++        for path in paths {
++            guard let weight = flatParameters[path + ".weight"], weight.ndim == 2 else {
++                throw LoRALoaderError.incompatibleModel("target layer does not exist: \(path)")
++            }
++            let input: Int
++            if let ql = quantizedModules[path] { input = ql.scales.shape[1] * ql.groupSize }
++            else { input = weight.shape[1] }
++            let pairs = loraManager.getLoRAPairs(for: path)
++            guard !pairs.isEmpty else { throw LoRAValidation.Failure("missing pair at \(path)") }
++            for (scale, a, b) in pairs {
++                guard scale.isFinite, a.ndim == 2, b.ndim == 2, a.shape[0] > 0,
++                      a.shape[0] == b.shape[1], a.shape[1] == input, b.shape[0] == weight.shape[0] else {
++                    throw LoRALoaderError.incompatibleModel("LoRA shape/scale differs from target layer: \(path)")
++                }
++            }
++        }
+         var mergedCount = 0
+-        var notFoundCount = 0
+ 
+         Flux2Debug.log("[LoRA] Merging weights into transformer...")
+ 
+@@ -763,13 +782,7 @@
+                 // The layer path needs ".weight" suffix to match model parameters
+                 let weightKey = layerPath + ".weight"
+ 
+-                guard let originalWeight = flatParameters[weightKey] else {
+-                    notFoundCount += 1
+-                    if notFoundCount <= 10 {
+-                        Flux2Debug.log("[LoRA] Warning: No weight found for layer: \(weightKey)")
+-                    }
+-                    continue
+-                }
++                let originalWeight = flatParameters[weightKey]! // validated before mutation
+ 
+                 // Check if this layer is a QuantizedLinear
+                 if let ql = quantizedModules[layerPath] {
+@@ -831,11 +844,8 @@
+             }
+         }
+ 
+-        if notFoundCount > 10 {
+-            Flux2Debug.log("[LoRA] ... and \(notFoundCount - 10) more layers not found")
+-        }
+-
+-        Flux2Debug.log("[LoRA] Merged \(mergedCount) layers (\(notFoundCount) not found)")
++        Flux2Debug.log("[LoRA] Merged \(mergedCount) layers")
++        return mergedCount
+     }
+ 
+     /// Groups LoRA layer paths by their block prefix for batched processing.
+diff --git a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+--- a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
++++ b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+@@ -344,10 +344,11 @@
+ 
+         // Merge LoRA weights if any are loaded
+         if let loraManager = loraManager, loraManager.count > 0 {
++            try loraManager.reloadClearedWeights()
+             MLX.Memory.peakMemory = 0
+             Flux2Debug.log("[LoRA] Before merge:")
+             memoryManager.logMemoryState()
+-            Flux2WeightLoader.mergeLoRAWeights(from: loraManager, into: transformer!)
++            _ = try Flux2WeightLoader.mergeLoRAWeights(from: loraManager, into: transformer!)
+             // Free LoRA matrices from memory after fusion (they're now baked into base weights)
+             loraManager.clearWeightsAfterFusion()
+             memoryManager.fullCleanup()
+@@ -375,41 +376,28 @@
+ 
+         let info = try loraManager!.loadLoRA(config)
+ 
+-        // Store scheduler overrides if present
+-        if let overrides = config.schedulerOverrides, overrides.hasOverrides {
+-            loraSchedulerOverrides = overrides
+-            Flux2Debug.log("[LoRA] Scheduler overrides detected:")
+-            if let sigmas = overrides.customSigmas {
+-                Flux2Debug.log("  - Custom sigmas: \(sigmas.count) values")
+-            }
+-            if let steps = overrides.numSteps {
+-                Flux2Debug.log("  - Recommended steps: \(steps)")
+-            }
+-            if let guidance = overrides.guidance {
+-                Flux2Debug.log("  - Recommended guidance: \(guidance)")
+-            }
+-        }
+-
+-        // Validate compatibility
+-        if info.targetModel != .unknown {
+-            let expectedModel: LoRAInfo.TargetModel
+-            switch model {
+-            case .dev: expectedModel = .dev
+-            case .klein4B, .klein4BBase: expectedModel = .klein4B
+-            case .klein9B, .klein9BBase, .klein9BKV: expectedModel = .klein9B
+-            }
+-
+-            if info.targetModel != expectedModel {
+-                Flux2Debug.log("[LoRA] Warning: LoRA was trained for \(info.targetModel.rawValue), but using \(model.rawValue)")
+-            }
+-        }
+-
+-        // If transformer is already loaded, merge LoRA weights immediately
+-        if let transformer = transformer {
+-            Flux2WeightLoader.mergeLoRAWeights(from: loraManager!, into: transformer)
+-            // Free LoRA matrices from memory after fusion (they're now baked into base weights)
+-            loraManager!.clearWeightsAfterFusion()
+-        }
++        do {
++            guard info.numLayers > 0 else { throw LoRAValidation.Failure("no applicable LoRA layers") }
++            if info.targetModel != .unknown {
++                let expected: LoRAInfo.TargetModel
++                switch model {
++                case .dev: expected = .dev
++                case .klein4B, .klein4BBase: expected = .klein4B
++                case .klein9B, .klein9BBase, .klein9BKV: expected = .klein9B
++                }
++                guard info.targetModel == expected else {
++                    throw LoRALoaderError.incompatibleModel("adapter targets \(info.targetModel.rawValue), selected \(model.rawValue)")
++                }
++            }
++            if let transformer = transformer {
++                _ = try Flux2WeightLoader.mergeLoRAWeights(from: loraManager!, into: transformer)
++                loraManager!.clearWeightsAfterFusion()
++            }
++        } catch {
++            loraManager!.unloadLoRA(name: config.name)
++            throw error
++        }
++        if let overrides = config.schedulerOverrides, overrides.hasOverrides { loraSchedulerOverrides = overrides }
+ 
+         return info
+     }

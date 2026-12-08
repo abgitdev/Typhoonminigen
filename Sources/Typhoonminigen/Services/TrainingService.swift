@@ -2,6 +2,7 @@ import Foundation
 import CoreGraphics
 import ImageIO
 import AppKit
+import CryptoKit
 import MLX
 import Flux2Core
 import FluxTextEncoders
@@ -9,151 +10,25 @@ import FluxTextEncoders
 /// Drives a LoRA training RUN through the pinned engine's clean GUI API, OUTSIDE the
 /// FluxEngine actor (exactly like `DescribeService` runs the VLM). The proven recipe:
 /// `LoRATrainingHelper.prepareTrainingDataMemoryOptimized` (load VAE → encode → unload →
-/// load text encoder → encode → unload) → `loadTransformerForTraining` (auto-downloads the
-/// ~8 GB non-distilled base) → `TrainingSession.start` (runs the trainer synchronously).
-///
-/// Chunk 2 = a deliberately small, THROWAWAY "smoke run": ~20 steps, no validation, no
-/// persistence — the earliest live proof that Klein 4B base actually trains on the 32 GB M4
-/// without OOM. The real forge/Session flow + persistence land in later chunks.
+/// load text encoder → encode → unload) → `loadTransformerForTraining` (the ~8 GB
+/// non-distilled base, from its selected local path) → `TrainingSession.start` (runs the
+/// trainer synchronously).
 ///
 /// GPU single-flight (training and image generation must never be resident together in 32 GB)
-/// is owned by the CALLER (`TrainingViewModel.runSmoke`), which evicts the inference pipeline
-/// with `engine.freeMemory()` then claims the global MLX pool with `engine.setDescribing(true)`
-/// — the same bracket the Describe path uses. No FluxEngine changes (a dedicated `training`
-/// flag is Chunk-5 hardening).
+/// is owned by the CALLER (`TrainingViewModel.startRun`), which claims the engine with
+/// `engine.beginVisionOperation()` before calling in — the same bracket the Describe path uses.
 enum TrainingService {
 
-    /// Live status pushed to the UI during a run.
-    struct Update: Sendable {
-        var phase: Phase
-        var step: Int
-        var totalSteps: Int
-        var latestLoss: Float?
-        var message: String
-    }
-
-    enum Phase: Sendable { case preparing, loadingModel, training, finished, failed }
+    enum Phase: Sendable { case preparing, loadingModel, previewing }
 
     enum TrainingError: LocalizedError {
         case notEnoughImages(Int)
         var errorDescription: String? {
             switch self {
             case .notEnoughImages(let n):
-                return "Need at least 4 images to train — found \(n)."
+                return L10n.tr("Need at least 4 images to train — found \(n).")
             }
         }
-    }
-
-    // MARK: - Smoke run
-
-    /// Run a short throwaway training to verify the engine + memory budget on real hardware.
-    /// The GPU must already be claimed by the caller (freeMemory + setDescribing(true)).
-    static func smokeRun(
-        folder: URL,
-        triggerWord: String = "tphn",
-        maxSteps: Int = 20,
-        onUpdate: @escaping @Sendable (Update) -> Void
-    ) async throws {
-        onUpdate(Update(phase: .preparing, step: 0, totalSteps: maxSteps, latestLoss: nil,
-                        message: "Reading images…"))
-
-        // Clean throwaway output dir (fresh each run so .forceFresh starts at step 0).
-        let outputDir = AppPaths.trainingRunsDir.appendingPathComponent("smoke", isDirectory: true)
-        try? FileManager.default.removeItem(at: outputDir)
-        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
-        // Leave ZERO residue: the smoke run is throwaway, so delete its working dir (cached
-        // latents, checkpoints, training state) on EVERY exit — success or throw. The user's
-        // source photos are never copied here; only derived latents are cached during the run,
-        // and they go with it.
-        defer { try? FileManager.default.removeItem(at: outputDir) }
-
-        // All heavy, non-Sendable work stays INSIDE one detached task so MLX values
-        // (latents, embeddings, transformer, session) never cross an isolation boundary.
-        try await Task.detached(priority: .userInitiated) {
-            let helper = LoRATrainingHelper()
-            let teLoader: @Sendable () async throws -> any TrainingTextEncoder = {
-                try await loadTextEncoder()
-            }
-
-            // Decode INSIDE this task, downsampled to 2× the 512 training resolution, and release
-            // the bitmaps the moment latents + embeddings exist (see runTraining for the full
-            // rationale) — they must not sit pinned through the ~8 GB base-transformer load.
-            let loaded = try loadImages(from: folder, maxPixel: 1024)
-            var images = loaded.images
-            // Surface silently-dropped (undecodable) files — see runTraining for the rationale.
-            if !loaded.unreadable.isEmpty {
-                onUpdate(Update(phase: .preparing, step: 0, totalSteps: maxSteps, latestLoss: nil,
-                                message: "\(images.count) of \(images.count + loaded.unreadable.count) images loaded (\(loaded.unreadable.count) unreadable — see Logs)"))
-            }
-
-            // PHASE 1+2 — encode latents (VAE) + embeddings (text encoder), each loaded then unloaded.
-            onUpdate(Update(phase: .preparing, step: 0, totalSteps: maxSteps, latestLoss: nil,
-                            message: "Encoding dataset…"))
-            let (latents, embeddings) = try await helper.prepareTrainingDataMemoryOptimized(
-                images: images,
-                vaeLoader: { try await loadVAE() },
-                textEncoderLoader: teLoader,
-                triggerWord: triggerWord,
-                maxResolution: 512,   // 512 (not 768) — quadratically smaller training activations to fit 32 GB
-                progressCallback: { phase, cur, total in
-                    onUpdate(Update(phase: .preparing, step: cur, totalSteps: max(total, 1),
-                                    latestLoss: nil, message: phase))
-                })
-            images = []   // the latents replace the bitmaps — free them before the base load
-
-            // PHASE 3 — load the non-distilled BASE transformer (auto-downloads ~8 GB if absent).
-            onUpdate(Update(phase: .loadingModel, step: 0, totalSteps: maxSteps, latestLoss: nil,
-                            message: "Loading base model…"))
-            let transformer = try await helper.loadTransformerForTraining(
-                modelType: .klein4B,   // helper resolves .klein4B → the base variant internally
-                progressCallback: { p, msg in
-                    onUpdate(Update(phase: .loadingModel, step: 0, totalSteps: maxSteps, latestLoss: nil,
-                                    message: p < 1 ? "Downloading base model \(Int(p * 100))%…" : msg))
-                })
-
-            // Engine config — short run, no validation (skips the distilled-model preview download).
-            var cfg = SimpleLoRAConfig(outputDir: outputDir)
-            cfg.rank = 32
-            cfg.alpha = 32
-            cfg.learningRate = 1e-4
-            cfg.maxSteps = maxSteps
-            cfg.saveEveryNSteps = 10
-            cfg.logEveryNSteps = 1
-            cfg.timestepSampling = .balanced
-            cfg.lossWeighting = .bellShaped
-            cfg.triggerWord = triggerWord
-            // DOP OFF for the smoke run: it reloads the ~4 GB text encoder co-resident with the
-            // ~8 GB base transformer (and never unloads it) — a real training-phase memory spike we
-            // don't need just to prove the pipeline trains. The real forge flow turns DOP on.
-            cfg.dopEnabled = false
-            // Gradient checkpointing ON — recomputes activations instead of storing them all
-            // (~30-40% less peak). REQUIRED: without it the 4B training-phase peak blew past 32 GB
-            // (32 GB swap) on the live M4 even with DOP off.
-            cfg.gradientCheckpointing = true
-            cfg.validationPrompts = []
-
-            // PHASE 4 — train. start() blocks synchronously on this detached thread; the observer
-            // (held WEAKLY by the controller) must outlive it, hence `_ = observer` after start().
-            onUpdate(Update(phase: .training, step: 0, totalSteps: maxSteps, latestLoss: nil,
-                            message: "Starting training…"))
-            let session = TrainingSession(outputDirectory: outputDir)
-            let observer = SmokeObserver(onUpdate: onUpdate, total: maxSteps)
-            session.addObserver(observer)
-
-            try await session.start(
-                config: cfg,
-                modelType: .klein4B,
-                resumeMode: .forceFresh,
-                transformer: transformer,
-                cachedLatents: latents,
-                cachedEmbeddings: embeddings,
-                vae: nil,             // deprecated/unused — latents are already encoded
-                textEncoder: nil)     // DOP is off → no lazy text-encoder closure needed
-            _ = observer              // keep the strong ref alive past start()
-        }.value
-
-        onUpdate(Update(phase: .finished, step: maxSteps, totalSteps: maxSteps, latestLoss: nil,
-                        message: "Smoke run complete → \(outputDir.lastPathComponent)"))
     }
 
     // MARK: - Folder → training images
@@ -162,27 +37,26 @@ enum TrainingService {
     /// `<name>.txt` caption if present. Requires at least 4 images.
     ///
     /// Decodes DOWNSAMPLED via ImageIO, not full-res NSImage: a 12 MP photo decoded whole is
-    /// ~48 MB, and a full dataset of those used to stay pinned through the ~8 GB base-transformer
+    /// ~48 MB, and a full dataset of those would stay pinned through the ~8 GB base-transformer
     /// load — the training path's biggest avoidable allocation. `maxPixel` should be 2× the run's
     /// training resolution: the engine's `resizeToValidDimensions` still does the exact final fit,
     /// and the 2× headroom keeps that step a quality downscale (never an upscale).
     /// `kCGImageSourceCreateThumbnailWithTransform` bakes the EXIF orientation into the pixels,
-    /// exactly as the old NSImage path rendered it.
+    /// matching how NSImage renders it.
     ///
-    /// Returns the loaded images PLUS the filenames that failed to decode. A truncated JPEG used
-    /// to vanish here without a trace — "24 images" silently trained on 23 — so every drop is
+    /// Returns the loaded images PLUS the filenames that failed to decode. A truncated JPEG must
+    /// not vanish without a trace ("24 images" silently training on 23), so every drop is
     /// logged with a reason AND handed back so the callers' phase line can say
     /// "23 of 24 images loaded (1 unreadable — see Logs)".
-    static func loadImages(from folder: URL, maxPixel: Int = 2048)
+    static func loadImages(from folder: URL, maxPixel: Int)
         throws -> (images: [LoRATrainingHelper.TrainingImage], unreadable: [String]) {
         let fm = FileManager.default
-        let exts: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "webp"]
         let entries = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil,
                                                    options: [.skipsHiddenFiles])) ?? []
         var out: [LoRATrainingHelper.TrainingImage] = []
         var unreadable: [String] = []
         for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
-        where exts.contains(url.pathExtension.lowercased()) {
+        where WorkshopDatasetService.imageExtensions.contains(url.pathExtension.lowercased()) {
             // Per-image pool: ImageIO's transient decode buffers die with the iteration,
             // not accumulated across the whole batch.
             autoreleasepool {
@@ -192,12 +66,12 @@ enum TrainingService {
                     kCGImageSourceThumbnailMaxPixelSize: max(1, maxPixel)
                 ]
                 guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-                    AppLog.error("Training: \(url.lastPathComponent) skipped — unreadable image header (corrupt file, or not really an image)")
+                    AppLog.error("Training: 1 image skipped — unreadable image header")
                     unreadable.append(url.lastPathComponent)
                     return
                 }
                 guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else {
-                    AppLog.error("Training: \(url.lastPathComponent) skipped — image data failed to decode (truncated or damaged file)")
+                    AppLog.error("Training: 1 image skipped — image data failed to decode")
                     unreadable.append(url.lastPathComponent)
                     return
                 }
@@ -211,12 +85,12 @@ enum TrainingService {
         return (images: out, unreadable: unreadable)
     }
 
-    // MARK: - Live training run (Chunk 5)
+    // MARK: - Live training run
 
     /// Events streamed from a real training run. Pre-training progress (`phase`) comes from this
     /// service; everything from `status` on comes from the engine's `TrainingObserver` (via `RunObserver`).
     enum RunEvent: Sendable {
-        case phase(Phase, String)            // preparing / loadingModel, with a message
+        case phase(Phase, String)            // preparing / loadingModel / previewing, with a message
         case status(String)                  // engine TrainingStatus rawValue (running/paused/checkpointing/…)
         case step(Int, Int, Float)           // step, totalSteps, loss
         case checkpoint(Int, URL)            // step, checkpoint directory
@@ -224,18 +98,21 @@ enum TrainingService {
         case paused(Int)                     // paused at step
         case resumed(Int)                    // resumed at step
         case finished(Bool, String)          // success, message
+        case notice(String)
     }
 
-    /// Drive a REAL training run through the engine's GUI API. Mirrors `smokeRun` but reads the frozen
-    /// dataset + the run's locked parameters, maps them to `SimpleLoRAConfig`, and runs with validation,
-    /// checkpoints and DOP. The `session` (created + observed by the caller, `@unchecked Sendable`) is what
+    /// Drive a REAL training run through the engine's GUI API. Reads the frozen dataset + the run's
+    /// locked parameters, maps them to `SimpleLoRAConfig`, and runs with validation, checkpoints
+    /// and DOP. The `session` (created + observed by the caller, `@unchecked Sendable`) is what
     /// the caller uses to pause/resume/stop. The GPU must already be claimed by the caller.
     static func runTraining(
         run: TrainingRun,
         session: TrainingSession,
-        onPhase: @escaping @Sendable (Phase, String) -> Void
+        onPhase: @escaping @Sendable (Phase, String) -> Void,
+        onNotice: @escaping @Sendable (String) -> Void = { _ in }
     ) async throws {
-        onPhase(.preparing, "Reading images…")
+        try AppRuntime.requireExternalExecution()
+        onPhase(.preparing, L10n.tr("Reading images…"))
         let params = run.params
         let tier = run.tier
         let trigger = run.triggerWord
@@ -254,60 +131,17 @@ enum TrainingService {
             // no cleanup — the engine deletes that marker itself the moment it reads it.)
             TrainingController.cleanupControlFiles(outputDir: outputDir)
 
-            let helper = LoRATrainingHelper()
-            let kleinVariant: KleinVariant = tier == .klein9B ? .klein9B : .klein4B
-            let teLoader: @Sendable () async throws -> any TrainingTextEncoder = {
-                try await loadTextEncoder(variant: kleinVariant)
+            try await session.controller.preparationBarrier()
+            let selection = try ModelsLibrary.selection(components: ModelSetupCatalog.training(tier))
+            let paths = try ModelsLibrary.resolve(selection)
+            let previewQuality = (try? ModelsLibrary.preferences.read().qualities[tier.rawValue]).flatMap(QualityPreset.init(rawValue:)) ?? tier.defaultQuality
+            let previewSelection = try? ModelsLibrary.selection(tier: tier, quality: previewQuality)
+            let previewPaths = previewSelection.flatMap { try? ModelsLibrary.resolve($0) }
+            if previewPaths == nil, !params.validationPrompts.isEmpty {
+                onNotice(L10n.tr("Validation previews skipped: the selected image model is unavailable. Training can continue."))
             }
-
-            // Decode INSIDE this task, downsampled to 2× the training resolution (see loadImages),
-            // then release the bitmaps (`images = []`) the moment latents + embeddings exist —
-            // BEFORE the ~8 GB base transformer loads. The engine only needs the pixels during
-            // prepare; the caption re-key below works from the lightweight filename/caption pairs.
-            let loaded = try loadImages(from: datasetDir,        // frozen dataset + sibling .txt captions
-                                        maxPixel: params.maxResolution * 2)
-            var images = loaded.images
-            // A drop here is otherwise invisible ("24 images" trains on 23): loadImages already
-            // logged each unreadable file, this phase line makes the shrunken count VISIBLE in the
-            // run UI (handleRunEvent mirrors it into runtime.message, so it also persists).
-            if !loaded.unreadable.isEmpty {
-                onPhase(.preparing, "\(images.count) of \(images.count + loaded.unreadable.count) images loaded (\(loaded.unreadable.count) unreadable — see Logs)")
-            }
-            let captionPairs = images.map { (filename: $0.filename, caption: $0.caption) }
-
-            // PHASE 1+2 — encode latents (VAE) + embeddings (text encoder), each loaded then unloaded.
-            onPhase(.preparing, "Encoding dataset…")
-            let (latents, embeddings) = try await helper.prepareTrainingDataMemoryOptimized(
-                images: images,
-                vaeLoader: { try await loadVAE() },
-                textEncoderLoader: teLoader,
-                triggerWord: trigger,
-                maxResolution: params.maxResolution,
-                progressCallback: { phase, _, _ in onPhase(.preparing, phase) })
-            images = []   // the latents replace the bitmaps — free them before the base load
-
-            // ── CRITICAL caption↔image pairing fix ────────────────────────────
-            // `embeddings` comes back keyed by CAPTION TEXT, but the engine's
-            // training loop pairs each latent to its caption BY IMAGE FILENAME
-            // (SimpleLoRATrainer.findCaption → embeddings[filename]). With distinct
-            // per-image captions every lookup misses and the loop silently falls
-            // back to `embeddings.keys.first`, training ALL images against one
-            // arbitrary caption. Re-key by filename so each latent resolves to its
-            // OWN caption. (App-side fix; no engine fork.)
-            var embeddingsByFilename: [String: CachedEmbeddingEntry] = [:]
-            for pair in captionPairs {
-                let full = trigger.isEmpty ? pair.caption : "\(trigger), \(pair.caption)"
-                if let entry = embeddings[full] { embeddingsByFilename[pair.filename] = entry }
-            }
-
-            // PHASE 3 — load the non-distilled BASE transformer (auto-downloads if absent).
-            onPhase(.loadingModel, "Loading base model…")
-            let transformer = try await helper.loadTransformerForTraining(
-                modelType: tier.flux2Model,
-                progressCallback: { p, msg in
-                    onPhase(.loadingModel, p < 1 ? "Downloading base model \(Int(p * 100))%…" : msg)
-                })
-
+            // Build the frozen configuration before allocating the base transformer.
+            // The session renders baseline/validation with training owners released.
             // Map the locked params → engine config.
             var cfg = SimpleLoRAConfig(outputDir: outputDir)
             cfg.rank = params.rank
@@ -321,7 +155,7 @@ enum TrainingService {
             cfg.logEveryNSteps = 1
             cfg.timestepSampling = SimpleLoRAConfig.TimestepSamplingMode(rawValue: params.timestepSampling.rawValue) ?? .balanced
             cfg.lossWeighting = SimpleLoRAConfig.LossWeightingMode(rawValue: params.lossWeighting.rawValue) ?? .bellShaped
-            cfg.gradientCheckpointing = true        // MANDATORY (the 76 GB OOM lesson)
+            cfg.gradientCheckpointing = true        // MANDATORY (without it the 4B graph OOMs at 76 GB)
             cfg.triggerWord = trigger
             cfg.dopEnabled = params.dopEnabled
             cfg.dopMultiplier = params.dopMultiplier
@@ -329,15 +163,17 @@ enum TrainingService {
             cfg.validationEveryNSteps = params.validationEveryNSteps
             cfg.validationSeed = params.validationSeed
             // Validation generates previews via the inference pipeline → needs the DISTILLED model.
-            // If it isn't downloaded, SKIP validation so training still completes (the base-only setup
-            // the user has). Otherwise the engine throws "transformer weights not found" mid-run.
+            // If it isn't installed, SKIP validation so training still completes on a base-only
+            // setup. Otherwise the engine throws "transformer weights not found" mid-run.
             let hi = params.maxResolution >= 1024
-            cfg.validationPrompts = validationModelPresent(tier: tier)
+            cfg.validationModelPaths = previewPaths
+            cfg.validationQuantization = tier.quantConfig(for: previewQuality)
+            cfg.validationPrompts = previewPaths != nil
                 ? params.validationPrompts.map { vp in
                     // [trigger] placeholder (one convention with Generate prompts): substitute
                     // the real trigger app-side and turn the engine's prepend OFF for that
                     // prompt, so the trigger can sit mid-sentence. No placeholder → the
-                    // stored applyTrigger toggle keeps deciding, exactly as before.
+                    // stored applyTrigger toggle decides.
                     let resolved = TriggerPlaceholder.resolve(
                         in: vp.prompt, triggers: trigger.isEmpty ? [] : [trigger])
                     return SimpleLoRAConfig.ValidationPromptConfig(
@@ -348,64 +184,225 @@ enum TrainingService {
                   }
                 : []
 
-            // DOP needs the lazy text-encoder closure (re-loads the encoder during training); off → nil.
-            let teClosure: (@Sendable (String) async throws -> MLXArray)? = params.dopEnabled
-                ? helper.createLazyTextEncoderClosure(loader: teLoader) : nil
+            let datasetIdentity: TrainingProvenance
+            if let original = run.provenance {
+                try original.verify(dataset: datasetDir)
+                datasetIdentity = original
+            } else {
+                datasetIdentity = try TrainingProvenance.capture(dataset: datasetDir, origin: "legacy-continuation-observation")
+            }
+            let resume = TrainingState.findLatestCheckpoint(in: outputDir)
+            if let resume, try supersedeStalePreviewRequest(in: resume.stateURL.deletingLastPathComponent(),
+                                                            step: resume.step, config: cfg, modelType: tier.flux2Model) {
+                onNotice(L10n.tr("Part of training was skipped. Check the run details."))
+            }
+            var receipt = TrainingExecutionReceipt(sessionID: run.runtime.sessionID ?? UUID(), runID: run.id, dataset: datasetIdentity,
+                params: params, trigger: trigger, models: selection, validationModels: previewSelection,
+                appVersion: AppVersion.current + " (" + AppVersion.build + ")",
+                appRevision: BuildIdentity.app,
+                engineRevision: BuildIdentity.engine,
+                capturedAt: Date())
+            receipt.resumedStep = resume?.step
+            receipt.weightsOnlyResume = run.weightsOnlyResume == true
+            if let resume {
+                let directory = resume.stateURL.deletingLastPathComponent()
+                let files = ["training_state.json", "lora.safetensors", "optimizer_state.safetensors",
+                             "accumulated_gradients.safetensors", "validation_request.json"].filter {
+                    FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path)
+                }
+                receipt.resumedCheckpoint = try TrainingProvenance.capture(dataset: directory, origin: "resume-checkpoint", selectedFiles: files)
+            }
+            let helper = LoRATrainingHelper()
+            let kleinVariant: KleinVariant = tier == .klein9B ? .klein9B : .klein4B
+            let teLoader: @Sendable () async throws -> any TrainingTextEncoder = {
+                try await loadTextEncoder(variant: kleinVariant, path: paths.textEncoder)
+            }
+
+            // Decode INSIDE this task, downsampled to 2× the training resolution (see loadImages),
+            // then release the bitmaps (`images = []`) the moment latents + embeddings exist —
+            // BEFORE the ~8 GB base transformer loads. The engine only needs the pixels during
+            // prepare; the caption re-key below works from the lightweight filename/caption pairs.
+            let loaded = try loadImages(from: datasetDir,        // frozen dataset + sibling .txt captions
+                                        maxPixel: params.maxResolution * 2)
+            var images = loaded.images
+            try datasetIdentity.verify(dataset: datasetDir)
+            receipt.loadedImageNames = images.map(\.filename)
+            receipt.skippedImageNames = loaded.unreadable
+            try receipt.save(in: outputDir)
+            // A drop here is otherwise invisible ("24 images" trains on 23): loadImages already
+            // logged each unreadable file, this phase line makes the shrunken count VISIBLE in the
+            // run UI (handleRunEvent mirrors it into runtime.message, so it also persists).
+            if !loaded.unreadable.isEmpty {
+                onNotice(L10n.tr("\(loaded.unreadable.count) unreadable training images were skipped."))
+                onPhase(.preparing, L10n.tr("\(images.count) of \(images.count + loaded.unreadable.count) images loaded (\(loaded.unreadable.count) unreadable — see Logs)"))
+            }
+            let captionPairs = images.map { (filename: $0.filename, caption: $0.caption) }
+
+            // PHASE 1+2 — encode latents (VAE) + embeddings (text encoder), each loaded then unloaded.
+            onPhase(.preparing, L10n.tr("Encoding dataset…"))
+            let (latents, embeddings) = try await helper.prepareTrainingDataMemoryOptimized(
+                images: images,
+                vaeLoader: { try await loadVAE(path: paths.vae) },
+                textEncoderLoader: teLoader,
+                triggerWord: trigger,
+                maxResolution: params.maxResolution,
+                control: session.controller,
+                progressCallback: { phase, _, _ in onPhase(.preparing, phase) })
+            images = []   // the latents replace the bitmaps — free them before the base load
+
+            // CRITICAL caption↔image pairing: `embeddings` comes back keyed by CAPTION TEXT, but
+            // the engine's training loop pairs each latent to its caption BY IMAGE FILENAME
+            // (SimpleLoRATrainer.findCaption → embeddings[filename]). With distinct
+            // per-image captions every lookup misses and the loop silently falls
+            // back to `embeddings.keys.first`, training ALL images against one
+            // arbitrary caption. Re-key by filename so each latent resolves to its
+            // OWN caption. (App-side workaround; the engine is not forked.)
+            var embeddingsByFilename: [String: CachedEmbeddingEntry] = [:]
+            for pair in captionPairs {
+                let full = trigger.isEmpty ? pair.caption : "\(trigger), \(pair.caption)"
+                if let entry = embeddings[full] { embeddingsByFilename[pair.filename] = entry }
+            }
+
+            try await session.controller.preparationBarrier()
+            // Each training segment owns its lazy DOP encoder. A preview must not
+            // retain the previous segment's encoder through a suspended closure.
+            let teFactory: TrainingSession.TextEncoderFactory?
+            if params.dopEnabled {
+                teFactory = { helper.createLazyTextEncoderClosure(loader: teLoader) }
+            } else {
+                teFactory = nil
+            }
+            let transformerLoader: TrainingSession.TransformerLoader = {
+                try await session.controller.preparationBarrier()
+                onPhase(.loadingModel, L10n.tr("Loading base model…"))
+                let transformer = try await helper.loadTransformerForTraining(
+                    modelType: tier.flux2Model, weightsPath: paths.transformer)
+                try await session.controller.preparationBarrier()
+                return transformer
+            }
 
             // start() blocks synchronously on this thread; the observer (already attached by the caller,
             // held strongly by the caller) reports progress. resumeMode .autoResume → fresh when no
             // checkpoint exists, resumes from the latest on a re-launch / resume.
+            guard TrainingState.findLatestCheckpoint(in: outputDir)?.step == receipt.resumedStep else { throw DataMigration.Failure.conflict }
+            if let resume, let original = receipt.resumedCheckpoint { try original.verify(dataset: resume.stateURL.deletingLastPathComponent()) }
             try await session.start(
                 config: cfg,
                 modelType: tier.flux2Model,
                 resumeMode: .autoResume,
-                transformer: transformer,
+                transformerLoader: transformerLoader,
                 cachedLatents: latents,
                 cachedEmbeddings: embeddingsByFilename,
-                vae: nil,
-                textEncoder: teClosure)
+                textEncoderFactory: teFactory,
+                weightsOnlyResume: run.weightsOnlyResume == true)
         }.value
     }
 
-    // MARK: - Forge support (Chunk 4)
+    // MARK: - Checkpoint preview request
 
-    /// Is the non-distilled BASE transformer for a tier already on disk? This is the real
-    /// "you must download the base weights" gate — the big ~8 GB (4B) / ~18 GB (9B) file. The text
-    /// encoder is small and `loadTransformerForTraining`/`KleinTextEncoder` auto-download it anyway.
-    static func baseModelPresent(tier: ModelTier) -> Bool {
-        let v: ModelRegistry.TransformerVariant = tier == .klein9B ? .klein9B_base_bf16 : .klein4B_base_bf16
-        return Flux2ModelDownloader.isDownloaded(.transformer(v))
+    /// The engine commits a checkpoint's preview work as `validation_request.json` and refuses
+    /// to resume when that request was made for another preview setup: a changed quality, a
+    /// moved or relinked model, or a preview model that is no longer available. Such a request
+    /// can never be honoured, so Resume/Extend would fail forever. Like a fresh run, the session
+    /// uses the current setup and the stale request is removed. Checkpoint weights, optimizer
+    /// and state stay untouched; already rendered previews stay listed in `validation_images.json`.
+    /// Returns true when unfinished preview work was dropped. File IO — call OFF the main actor.
+    static func supersedeStalePreviewRequest(in checkpoint: URL, step: Int, config: SimpleLoRAConfig,
+                                             modelType: Flux2Model) throws -> Bool {
+        struct StoredRequest: Decodable {
+            struct Image: Decodable { let fileName: String }
+            let version: Int
+            let step: Int
+            let configurationDigest: String
+            let expectedImages: [Image]
+        }
+        let fm = FileManager.default
+        let file = checkpoint.appendingPathComponent("validation_request.json")
+        guard fm.fileExists(atPath: file.path) else { return false }
+        // An unreadable request would make the engine fail the same way; it is stale too.
+        let stored = try? JSONDecoder().decode(StoredRequest.self, from: Data(contentsOf: file))
+        if let stored, stored.version == 1, stored.step == step,
+           stored.configurationDigest == (try previewRequestDigest(config: config, modelType: modelType)) {
+            return false   // same setup: the engine finishes any outstanding preview itself
+        }
+        let rendered = (try? Data(contentsOf: checkpoint.appendingPathComponent("validation_images.json")))
+            .flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? []
+        let finished = stored.map { Set($0.expectedImages.map(\.fileName)).isSubset(of: rendered) } ?? false
+        try fm.removeItem(at: file)
+        return !finished
+    }
+
+    /// The engine's preview-request identity (`TrainingPreviewRequest.configurationDigest`).
+    /// Must stay byte-for-byte equal to the engine; `check_training_ownership` compares them.
+    static func previewRequestDigest(config: SimpleLoRAConfig, modelType: Flux2Model) throws -> String {
+        let prompts: [[String: Any]] = config.validationPrompts.map { prompt in
+            ["prompt": prompt.prompt, "is512": prompt.is512, "is1024": prompt.is1024,
+             "applyTrigger": prompt.applyTrigger, "seed": String(prompt.seed ?? config.validationSeed),
+             "referenceImage": prompt.referenceImage?.standardizedFileURL.path ?? ""]
+        }
+        let quantizationEncoder = JSONEncoder()
+        quantizationEncoder.outputFormatting = [.sortedKeys]
+        let quantization = try quantizationEncoder.encode(config.validationQuantization ?? .balanced)
+        let paths = config.validationModelPaths
+        let identity: [String: Any] = [
+            "model": modelType.rawValue, "prompts": prompts,
+            "trigger": config.triggerWord ?? "", "steps": config.validationSteps,
+            "quantization": String(decoding: quantization, as: UTF8.self),
+            "transformer": paths?.transformer.standardizedFileURL.path ?? "",
+            "textEncoder": paths?.textEncoder.standardizedFileURL.path ?? "",
+            "vae": paths?.vae.standardizedFileURL.path ?? ""
+        ]
+        let data = try JSONSerialization.data(withJSONObject: identity, options: [.sortedKeys])
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: - Forge support
+
+    /// Base (training) and preview model availability for the training screens. Validating the
+    /// registry lists folders, takes the catalog lock and reads every safetensors header — on a
+    /// NAS or external disk that is slow — so it runs OFF the main actor, never in a view body.
+    static func modelReadiness(tier: ModelTier) async -> (base: Bool, preview: Bool) {
+        await Task.detached(priority: .userInitiated) {
+            (base: baseModelPresent(tier: tier), preview: validationModelPresent(tier: tier))
+        }.value
+    }
+
+    /// Are the explicitly selected training components available, including the BASE
+    /// transformer and text encoder? Missing components must be set up in Models.
+    private static func baseModelPresent(tier: ModelTier) -> Bool {
+        (try? ModelsLibrary.selection(components: ModelSetupCatalog.training(tier))) != nil
     }
 
     /// Whether the tier's DISTILLED inference model is on disk. Validation PREVIEWS are generated by
     /// the inference pipeline (Flux2Pipeline), which needs the distilled transformer + encoder — NOT the
     /// training base. When it's absent, training still runs fine but validation must be skipped (the engine
     /// would otherwise throw "transformer weights not found"). The base is what training itself uses.
-    static func validationModelPresent(tier: ModelTier) -> Bool {
-        let variants: [ModelRegistry.TransformerVariant] = tier == .klein9B
-            ? [.klein9B_bf16] : [.klein4B_8bit, .klein4B_bf16]
-        let transformerOK = variants.contains { Flux2ModelDownloader.isDownloaded(.transformer($0)) }
-        return transformerOK && tier.isEncoderDownloaded
+    private static func validationModelPresent(tier: ModelTier) -> Bool {
+        let quality = (try? ModelsLibrary.preferences.read().qualities[tier.rawValue]).flatMap(QualityPreset.init(rawValue:)) ?? tier.defaultQuality
+        return (try? ModelsLibrary.selection(tier: tier, quality: quality)) != nil
     }
 
-    /// Curated training-phase peak footprint (GB) — LIVE-MEASURED: 4B = 22 GB at 512/GC-on;
-    /// 9B = 33+ GB at 512/rank 32/GC-on (measured 2026-07-02 on a 32 GB M4: footprint hit 33 GB and
-    /// swap exploded 2.4→12.5 GB within 60 s — the machine FROZE). NOT the engine's `estimateMemoryGB`
-    /// (which under-reported 10 GB vs the real 22).
+    /// Planning estimate in GiB, derived from limited historical 512px/GC observations.
+    /// Resolution/DOP increments are heuristics, not measurements of the selected run.
+    /// Rank, batch size, dataset caching and validation can change the actual peak.
+    /// Retain these conservative floors; passing the gate is not a memory guarantee.
     static func estimatedPeakGB(tier: ModelTier, resolution: Int, dopEnabled: Bool) -> Int {
-        let base = tier == .klein9B ? 34 : 22          // both tiers live-verified (4B measured 22, matches Help/Models "~22 GB") — do NOT lower these
+        let base = tier == .klein9B ? 34 : 22          // Conservative historical floors; not a measurement of this run.
         let resBump = resolution >= 1024 ? 6 : (resolution >= 768 ? 3 : 0)
         let dopBump = dopEnabled ? 4 : 0               // DOP keeps the ~4 GB text encoder co-resident during training
         return base + resBump + dopBump
     }
 
-    /// HARD RAM gate: a training whose estimated peak exceeds physical RAM froze a real machine
-    /// (the 9B-on-32-GB incident) — macOS swap cannot absorb a working set this hot. Blocks
+    /// HARD RAM gate: a training whose estimated peak exceeds physical RAM can freeze the machine
+    /// (observed with 9B on 32 GB) — macOS swap cannot absorb a working set this hot. Blocks
     /// forge, Start, Resume, Extend and the queue. Big-RAM Macs (Studio 64 GB+) pass untouched.
     static func exceedsPhysicalRAM(tier: ModelTier, resolution: Int, dopEnabled: Bool) -> Bool {
         let installed = SystemRAM.installedGB
         return estimatedPeakGB(tier: tier, resolution: resolution, dopEnabled: dopEnabled) > installed
     }
+
+    /// Step number of a `checkpoint_NNNNNN` directory.
+    private static func checkpointStep(_ dir: URL) -> Int? { Int(dir.lastPathComponent.split(separator: "_").last ?? "") }
 
     /// Delete the (large, resume-only) optimizer states from a finished run's checkpoints. The LoRA
     /// weights (`lora.safetensors`) stay — checkpoints remain reviewable + publishable — saving ~370 MB
@@ -414,11 +411,10 @@ enum TrainingService {
     static func trimOptimizerStates(in outputDir: URL, keepLatest: Bool = false) {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(at: outputDir, includingPropertiesForKeys: nil) else { return }
-        func step(_ dir: URL) -> Int? { Int(dir.lastPathComponent.split(separator: "_").last ?? "") }
-        let checkpoints = entries.filter { $0.lastPathComponent.hasPrefix("checkpoint_") }
-        let latestStep = checkpoints.compactMap(step).max()
+        let checkpoints = entries.filter { $0.lastPathComponent.hasPrefix("checkpoint_") && (try? StoredPath.child($0.lastPathComponent, in: outputDir)) != nil }
+        let latestStep = checkpoints.compactMap(checkpointStep).max()
         for dir in checkpoints {
-            if keepLatest, let s = step(dir), s == latestStep { continue }
+            if keepLatest, let s = checkpointStep(dir), s == latestStep { continue }
             try? fm.removeItem(at: dir.appendingPathComponent("optimizer_state.safetensors"))
         }
     }
@@ -427,8 +423,8 @@ enum TrainingService {
     /// `optimizer_state.safetensors` and `training_state.json` — from every checkpoint dir older
     /// than the newest `keep`, so multi-checkpoint overnight runs don't fill the disk. Validation
     /// PNGs are NEVER touched, so the compare matrix stays complete end-to-end. Exempt from
-    /// pruning: the steps in `exempt` (the published checkpoint) and the engine's best-loss step
-    /// (read from the newest `training_state.json`). `training_state.json` goes WITH the weights
+    /// pruning: the steps in `exempt` (the published checkpoint) and the checkpoint nearest the
+    /// engine's best-loss step (read from the newest `training_state.json`). `training_state.json` goes WITH the weights
     /// so the engine's resume-from-latest can never land on a weightless checkpoint. Distinct from
     /// `trimOptimizerStates` (the post-run optimizer-only trim) — this runs DURING the run and
     /// removes the weights too. Returns the bytes freed. File IO — call OFF the main actor.
@@ -437,9 +433,8 @@ enum TrainingService {
         guard keep > 0 else { return 0 }
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(at: outputDir, includingPropertiesForKeys: nil) else { return 0 }
-        func step(_ dir: URL) -> Int? { Int(dir.lastPathComponent.split(separator: "_").last ?? "") }
-        let checkpoints = entries.filter { $0.lastPathComponent.hasPrefix("checkpoint_") }
-            .compactMap { dir in step(dir).map { (step: $0, dir: dir) } }
+        let checkpoints = entries.filter { $0.lastPathComponent.hasPrefix("checkpoint_") && (try? StoredPath.child($0.lastPathComponent, in: outputDir)) != nil }
+            .compactMap { dir in checkpointStep(dir).map { (step: $0, dir: dir) } }
             .sorted { $0.step > $1.step }                      // newest first
         guard checkpoints.count > keep else { return 0 }
         var protected = Set(checkpoints.prefix(keep).map(\.step)).union(exempt)
@@ -448,12 +443,15 @@ enum TrainingService {
         if let newest = checkpoints.first,
            let data = try? Data(contentsOf: newest.dir.appendingPathComponent("training_state.json")),
            let probe = try? JSONDecoder().decode(StateProbe.self, from: data),
-           let best = probe.bestLossStep {
-            protected.insert(best)
+           let best = probe.bestLossStep,
+           // Checkpoints exist only every saveEveryNSteps, so the best-loss STEP is rarely one:
+           // keep the newest checkpoint at or before it — the saved weights closest to the best loss.
+           let nearest = checkpoints.map(\.step).filter({ $0 <= best }).max() {
+            protected.insert(nearest)
         }
         var freed: Int64 = 0
         for cp in checkpoints where !protected.contains(cp.step) {
-            for name in ["lora.safetensors", "optimizer_state.safetensors", "training_state.json"] {
+            for name in ["lora.safetensors", "optimizer_state.safetensors", "accumulated_gradients.safetensors", "training_state.json"] {
                 let file = cp.dir.appendingPathComponent(name)
                 guard let attrs = try? fm.attributesOfItem(atPath: file.path) else { continue }
                 let size = (attrs[.size] as? Int64) ?? 0
@@ -475,7 +473,7 @@ enum TrainingService {
     static func freezeDataset(from workshop: Workshop, to datasetDir: URL,
                               mirror: Bool = false) throws -> (written: Int, skipped: Int) {
         let fm = FileManager.default
-        try? fm.removeItem(at: datasetDir)
+        if fm.fileExists(atPath: datasetDir.path) { try fm.removeItem(at: datasetDir) }
         try fm.createDirectory(at: datasetDir, withIntermediateDirectories: true)
         var n = 0
         var skipped = 0
@@ -483,15 +481,17 @@ enum TrainingService {
         // Stems already frozen in this snapshot (lowercased — APFS default is case-insensitive).
         // The caption sidecar is `<stem>.txt`, so two dataset files sharing a stem ("photo.jpg" +
         // "photo.png") would freeze ONE caption file — the second write clobbers the first, and
-        // loadImages then feeds BOTH images the surviving caption. Import now uniquifies on the
-        // stem, but workshops imported BEFORE that fix can still carry colliders — rename the
+        // loadImages then feeds BOTH images the surviving caption. Import uniquifies on the
+        // stem, but older workshops can still carry colliders — rename the
         // second file inside the SNAPSHOT only (originals untouched; the engine pairs captions by
         // the frozen filename, so a rename here is transparent to training).
         var seenStems = Set<String>()
         for ref in workshop.images {
-            let src = workshop.imageURL(ref)
+            guard StoredPath.isComponent(ref.fileName) else { throw StoredPath.Failure.invalidName }
+            // Old workshop symlinks are materialized here too; they never survive into a run.
+            let src = workshop.imagesDir.appendingPathComponent(ref.fileName)
             guard fm.fileExists(atPath: src.path) else {
-                AppLog.error("Freeze: \(ref.fileName) is missing from the workshop folder — skipped")
+                AppLog.error("Freeze: 1 workshop image is missing — skipped")
                 skipped += 1
                 continue
             }
@@ -505,11 +505,11 @@ enum TrainingService {
                 i += 1
             }
             if destName != ref.fileName {
-                AppLog.warn("Freeze: \(ref.fileName) shares a caption stem with another dataset file — frozen as \(destName) so each keeps its own caption")
+                AppLog.warn("Freeze: 1 duplicate caption stem renamed")
             }
-            let dest = datasetDir.appendingPathComponent(destName)
-            do { try fm.copyItem(at: src, to: dest) } catch {
-                AppLog.error("Freeze: couldn't copy \(ref.fileName): \(error.localizedDescription)")
+            let dest = try StoredPath.child(destName, in: datasetDir)
+            do { try WorkshopDatasetService.materializeImage(from: src, to: dest) } catch {
+                AppLog.error("Freeze: 1 image could not be copied")
                 skipped += 1
                 continue
             }
@@ -519,8 +519,7 @@ enum TrainingService {
                 // BARE caption only — the trigger word is prepended by the engine at train time.
                 let txt = dest.deletingPathExtension().appendingPathExtension("txt")
                 do { try caption.write(to: txt, atomically: true, encoding: .utf8) } catch {
-                    // The image still trains, just caption-less — worth a trace, not a skip.
-                    AppLog.error("Freeze: caption for \(ref.fileName) not written (trains caption-less): \(error.localizedDescription)")
+                    throw error
                 }
             }
             copied.append((dest, caption))
@@ -531,7 +530,7 @@ enum TrainingService {
         if mirror {
             for item in copied {
                 guard let flipURL = writeMirroredCopy(of: item.dest, in: datasetDir, seenStems: &seenStems) else {
-                    AppLog.error("Freeze: mirrored copy of \(item.dest.lastPathComponent) failed — skipped")
+                    AppLog.error("Freeze: 1 mirrored image copy failed — skipped")
                     skipped += 1
                     continue
                 }
@@ -539,7 +538,7 @@ enum TrainingService {
                     // Same caption — both filenames resolve to the same embedding at train time.
                     let txt = flipURL.deletingPathExtension().appendingPathExtension("txt")
                     do { try item.caption.write(to: txt, atomically: true, encoding: .utf8) } catch {
-                        AppLog.error("Freeze: caption for \(flipURL.lastPathComponent) not written (trains caption-less): \(error.localizedDescription)")
+                        throw error
                     }
                 }
                 n += 1
@@ -593,18 +592,9 @@ enum TrainingService {
 
     // MARK: - Model loaders (mirror TrainLoRACommand.swift)
 
-    /// Load the shared Flux.2 VAE (downloads if missing — it ships with Klein, so effectively present).
-    private static func loadVAE() async throws -> AutoencoderKLFlux2 {
-        let component = ModelRegistry.ModelComponent.vae(.standard)
-        var modelPath = Flux2ModelDownloader.findModelPath(for: component)
-        if modelPath == nil {
-            modelPath = try await Flux2ModelDownloader().download(component) { _, _ in }
-        }
-        guard let base = modelPath else {
-            throw TrainingError.notEnoughImages(0)   // unreachable — VAE ships with Klein
-        }
-        let vaeSub = base.appendingPathComponent("vae")
-        let weightsPath = FileManager.default.fileExists(atPath: vaeSub.path) ? vaeSub : base
+    private static func loadVAE(path: URL) async throws -> AutoencoderKLFlux2 {
+        let sub = path.appendingPathComponent("vae")
+        let weightsPath = FileManager.default.fileExists(atPath: sub.path) ? sub : path
         let vae = AutoencoderKLFlux2()
         let weights = try Flux2WeightLoader.loadWeights(from: weightsPath)
         try Flux2WeightLoader.applyVAEWeights(weights, to: vae)
@@ -612,58 +602,14 @@ enum TrainingService {
         return vae
     }
 
-    /// Load the Klein text encoder (Qwen3). `load()` is `@MainActor`-isolated.
-    /// Quantization follows what's ALREADY on disk: the Models tab's LoRA-Training rows install
-    /// the 4-bit encoder, and the old hardcoded 8-bit here silently re-downloaded ~4 GB at Start
-    /// even though the UI said "2/2 complete". 8-bit is still preferred when present.
     @MainActor
-    private static func loadTextEncoder(variant: KleinVariant = .klein4B) async throws -> any TrainingTextEncoder {
-        let eightBit: Qwen3Variant = variant == .klein9B ? .qwen3_8B_8bit : .qwen3_4B_8bit
-        let fourBit: Qwen3Variant = variant == .klein9B ? .qwen3_8B_4bit : .qwen3_4B_4bit
-        let quantization: MistralQuantization
-        if TextEncoderModelDownloader.isQwen3ModelDownloaded(variant: eightBit) {
-            quantization = .mlx8bit
-        } else if TextEncoderModelDownloader.isQwen3ModelDownloaded(variant: fourBit) {
-            quantization = .mlx4bit
-        } else {
-            quantization = .mlx4bit   // nothing on disk → fetch the smaller one (the Models-tab row)
-        }
-        let enc = KleinTextEncoder(variant: variant, quantization: quantization)
-        try await enc.load()
+    private static func loadTextEncoder(variant: KleinVariant = .klein4B, path: URL) async throws -> any TrainingTextEncoder {
+        let enc = KleinTextEncoder(variant: variant, quantization: .mlx4bit)
+        do { try await enc.load(from: path) }
+        catch { enc.unload(); throw error }
         return enc
     }
-}
 
-// MARK: - Observer adapter
-
-/// Bridges the engine's training-thread `TrainingObserver` callbacks to the app's `@Sendable`
-/// status sink. `@unchecked Sendable` is sound: callbacks fire serially from the training loop
-/// and only forward into the (already thread-safe) `onUpdate` sink.
-private final class SmokeObserver: TrainingObserver, @unchecked Sendable {
-    private let onUpdate: @Sendable (TrainingService.Update) -> Void
-    private let total: Int
-    private var lastLoss: Float?
-
-    init(onUpdate: @escaping @Sendable (TrainingService.Update) -> Void, total: Int) {
-        self.onUpdate = onUpdate
-        self.total = total
-    }
-
-    func trainingStepCompleted(step: Int, totalSteps: Int, loss: Float) {
-        lastLoss = loss
-        onUpdate(.init(phase: .training, step: step, totalSteps: totalSteps > 0 ? totalSteps : total,
-                       latestLoss: loss, message: "Training…"))
-    }
-
-    func trainingCheckpointSaved(step: Int, path: URL) {
-        onUpdate(.init(phase: .training, step: step, totalSteps: total, latestLoss: lastLoss,
-                       message: "Checkpoint saved at step \(step)"))
-    }
-
-    func trainingFinished(success: Bool, message: String) {
-        onUpdate(.init(phase: success ? .finished : .failed, step: total, totalSteps: total,
-                       latestLoss: lastLoss, message: message))
-    }
 }
 
 /// Bridges the engine's `TrainingObserver` callbacks (fired serially off-main from the training loop)
@@ -678,7 +624,19 @@ final class RunObserver: TrainingObserver, @unchecked Sendable {
     func trainingStepCompleted(step: Int, totalSteps: Int, loss: Float) { sink(.step(step, totalSteps, loss)) }
     func trainingCheckpointSaved(step: Int, path: URL) { sink(.checkpoint(step, path)) }
     func trainingValidationCompleted(step: Int, images: [URL]) { sink(.validation(step, images)) }
+    /// Baseline/validation previews take minutes (preview model load, renders, base reload).
+    func trainingPreviewWillStart(step _: Int?) { sink(.phase(.previewing, L10n.tr("Rendering…"))) }
     func trainingFinished(success: Bool, message: String) { sink(.finished(success, message)) }
     func trainingPaused(atStep: Int) { sink(.paused(atStep)) }
     func trainingResumed(atStep: Int) { sink(.resumed(atStep)) }
+    func trainingWarning(_ code: String) {
+        let message: String
+        switch code {
+        case "dop-caption-skipped": message = L10n.tr("Some DOP preservation captions could not be encoded; preservation is incomplete.")
+        case "dop-disabled": message = L10n.tr("DOP preservation was requested but is unavailable for this run.")
+        case "training-embedding-skipped": message = L10n.tr("A training input was skipped because its text embedding is unavailable.")
+        default: message = L10n.tr("Part of training was skipped. Check the run details.")
+        }
+        sink(.notice(message))
+    }
 }

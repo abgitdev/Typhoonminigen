@@ -1,0 +1,137 @@
+diff --git a/Sources/Flux2Core/Training/Control/TrainingSession.swift b/Sources/Flux2Core/Training/Control/TrainingSession.swift
+index 33908f5..eb8e7b0 100644
+--- a/Sources/Flux2Core/Training/Control/TrainingSession.swift
++++ b/Sources/Flux2Core/Training/Control/TrainingSession.swift
+@@ -5,6 +5,7 @@ import Foundation
+ import MLX
+ import MLXNN
+ import MLXOptimizers
++import FluxTextEncoders
+ 
+ /// High-level training session that can be controlled and observed
+ /// Designed for integration with GUI applications
+@@ -302,12 +303,21 @@ public final class TrainingSession: @unchecked Sendable {
+         lastSegmentTrainerForTesting = trainer
+         defer { self.trainer = nil }
+         let encoder = textEncoderFactory?()
+-        return try await trainer.trainSegment(transformer: transformer, cachedLatents: cachedLatents,
+-            cachedEmbeddings: cachedEmbeddings, textEncoder: encoder,
+-            startStep: continuation.startStep,
+-            optimizerState: weightsOnlyResume ? nil : continuation.optimizerState,
+-            resumedState: continuation.state, restoreAccumulatedGradients: !weightsOnlyResume,
+-            yieldForValidation: true, skipBaseline: true, initialLossHistory: lossHistory)
++        let outcome: SimpleLoRATrainer.SegmentOutcome
++        do {
++            outcome = try await trainer.trainSegment(transformer: transformer, cachedLatents: cachedLatents,
++                cachedEmbeddings: cachedEmbeddings, textEncoder: encoder,
++                startStep: continuation.startStep,
++                optimizerState: weightsOnlyResume ? nil : continuation.optimizerState,
++                resumedState: continuation.state, restoreAccumulatedGradients: !weightsOnlyResume,
++                yieldForValidation: true, skipBaseline: true, initialLossHistory: lossHistory)
++        } catch {
++            if modelType != .dev { await FluxTextEncoders.shared.unloadKleinModel() }
++            throw error
++        }
++        // Releasing the lazy wrapper does not release the singleton's model owners.
++        if modelType != .dev { await FluxTextEncoders.shared.unloadKleinModel() }
++        return outcome
+     }
+ 
+     private func executePreview(_ request: PreviewRequest, config: SimpleLoRAConfig, modelType: Flux2Model) async throws {
+diff --git a/Sources/Flux2Core/Training/LoRATrainingHelper.swift b/Sources/Flux2Core/Training/LoRATrainingHelper.swift
+index 5fdae70..8372db8 100644
+--- a/Sources/Flux2Core/Training/LoRATrainingHelper.swift
++++ b/Sources/Flux2Core/Training/LoRATrainingHelper.swift
+@@ -570,42 +570,49 @@ extension LoRATrainingHelper {
+ 
+         let textEncoder = try await textEncoderLoader()
+ 
+-        // Collect unique captions
+-        var uniqueCaptions: [String] = []
+-        for trainingImage in images {
+-            let fullCaption: String
+-            if let trigger = triggerWord, !trigger.isEmpty {
+-                fullCaption = "\(trigger), \(trainingImage.caption)"
+-            } else {
+-                fullCaption = trainingImage.caption
+-            }
+-            if cachedEmbeddings[fullCaption] == nil {
+-                uniqueCaptions.append(fullCaption)
+-                // Placeholder to mark as "will be encoded"
+-                cachedEmbeddings[fullCaption] = CachedEmbeddingEntry(
+-                    caption: fullCaption,
+-                    embedding: MLXArray([0])  // Temporary placeholder
+-                )
++        do {
++            // Collect unique captions
++            var uniqueCaptions: [String] = []
++            for trainingImage in images {
++                let fullCaption: String
++                if let trigger = triggerWord, !trigger.isEmpty {
++                    fullCaption = "\(trigger), \(trainingImage.caption)"
++                } else {
++                    fullCaption = trainingImage.caption
++                }
++                if cachedEmbeddings[fullCaption] == nil {
++                    uniqueCaptions.append(fullCaption)
++                    // Placeholder to mark as "will be encoded"
++                    cachedEmbeddings[fullCaption] = CachedEmbeddingEntry(
++                        caption: fullCaption,
++                        embedding: MLXArray([0])  // Temporary placeholder
++                    )
++                }
+             }
+-        }
+ 
+-        progressCallback?("Encoding embeddings", 0, uniqueCaptions.count)
++            progressCallback?("Encoding embeddings", 0, uniqueCaptions.count)
+ 
+-        // Encode each unique caption
+-        for (index, caption) in uniqueCaptions.enumerated() {
+-            try await control?.preparationBarrier()
+-            let embedding = try textEncoder.encodeForTraining(caption)
+-            cachedEmbeddings[caption] = CachedEmbeddingEntry(
+-                caption: caption,
+-                embedding: embedding
+-            )
++            // Encode each unique caption
++            for (index, caption) in uniqueCaptions.enumerated() {
++                try await control?.preparationBarrier()
++                let embedding = try textEncoder.encodeForTraining(caption)
++                cachedEmbeddings[caption] = CachedEmbeddingEntry(
++                    caption: caption,
++                    embedding: embedding
++                )
+ 
+-            progressCallback?("Encoding embeddings", index + 1, uniqueCaptions.count)
++                progressCallback?("Encoding embeddings", index + 1, uniqueCaptions.count)
+ 
+-            // Clear cache periodically
+-            if (index + 1) % 3 == 0 {
+-                MLX.Memory.clearCache()
++                // Clear cache periodically
++                if (index + 1) % 3 == 0 {
++                    MLX.Memory.clearCache()
++                }
+             }
++        } catch {
++            await textEncoder.unload()
++            eval([])
++            MLX.Memory.clearCache()
++            throw error
+         }
+ 
+         // Unload text encoder
+diff --git a/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift b/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
+index e64aa94..fa9007c 100644
+--- a/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
++++ b/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
+@@ -823,7 +823,7 @@ public final class SimpleLoRATrainer {
+             }
+ 
+             // Each preview needs a native checkpoint, even when the save cadence differs.
+-            let shouldCheckpoint = isScheduledCheckpoint || isManualCheckpoint || needsValidation
++            let shouldCheckpoint = isScheduledCheckpoint || isManualCheckpoint || needsValidation || step == config.maxSteps
+             if shouldCheckpoint {
+                 try await saveCheckpoint(step: step, transformer: transformer, optimizer: optimizer,
+                                          accumulatedGrads: accumulatedGrads, previewRequest: previewRequest)

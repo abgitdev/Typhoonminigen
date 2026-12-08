@@ -1,11 +1,7 @@
 import SwiftUI
 
-// ============================================================
-//  Window chrome: custom 48px header, 216px sidebar, 28px
-//  bottom status bar (design_handoff_header_redesign, «A · Clean
-//  base»). Real macOS traffic lights are kept via
-//  .windowStyle(.hiddenTitleBar) — we only inset for them.
-// ============================================================
+// Window chrome: custom 48pt header, sidebar and 28pt bottom status bar. The real macOS
+// traffic lights are kept via .windowStyle(.hiddenTitleBar); the header only insets for them.
 
 /// 28×28 header icon button for panel toggles. Active = lit surface + bright
 /// glyph; inactive = faint glyph, surface only on hover.
@@ -31,6 +27,8 @@ struct FxPanelToggle: View {
         .buttonStyle(.plain)
         .onHover { hover = $0 }
         .help(help)
+        .accessibilityLabel(help)
+        .accessibilityValue(active ? L10n.tr("Shown") : L10n.tr("Hidden"))
     }
 }
 
@@ -61,7 +59,7 @@ struct FxModelChip: View {
                 .frame(width: 6, height: 6)
                 .shadow(color: .fxEmber, radius: 3)
             Text(name).foregroundStyle(Color.fxEmberHi)
-            Text("· \(state)").foregroundStyle(Color.fxEmberHi.opacity(0.55))
+            Text("· \(state)").foregroundStyle(Color.fxHdrMuted)
         }
         .font(.fxMono(11.5))
         .lineLimit(1)
@@ -85,7 +83,7 @@ struct FxUpdatePill: View {
                 Image(systemName: "arrow.down.circle")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Color.fxEmber)
-                Text("update \(version)").foregroundStyle(Color.fxEmberHi)
+                Text(L10n.tr("update \(version)")).foregroundStyle(Color.fxEmberHi)
             }
             .font(.fxMono(11.5))
             .lineLimit(1)
@@ -96,35 +94,38 @@ struct FxUpdatePill: View {
                 .strokeBorder(Color.fxEmberBorder, lineWidth: 1))
         }
         .buttonStyle(.plain)
-        .help("Version \(version) is available — click to open the release page. Right-click to skip this version.")
+        .help(L10n.tr("Version \(version) is available — click to open the release page. Right-click to skip this version."))
     }
 }
 
-/// Top chrome bar («A · Clean base»). Leaves room for the real traffic lights,
+/// Top chrome bar. Leaves room for the real traffic lights,
 /// then the sidebar toggle, logo mark while the sidebar is collapsed, and the
 /// "Typhoonminigen / <view>" breadcrumb. Center stays empty; caller supplies
-/// the right group (live progress, model chip, rail toggle).
+/// the right group (update pill, live progress, model chip, rail toggle).
 struct FxTitleBar<Trailing: View>: View {
     let section: String
     @Binding var sidebarVisible: Bool
+    var compact = false
     @ViewBuilder var trailing: () -> Trailing
 
     // Trailing edge of the real traffic lights — queried from the window because
-    // their position varies across macOS versions and was leaving a dead gap
-    // before the left group with a hardcoded inset. 0 = lights hidden (fullscreen).
+    // their position varies across macOS versions, so a hardcoded inset leaves a dead
+    // gap before the left group. 0 = lights hidden (fullscreen).
     @State private var lightsMaxX: CGFloat = 58
 
     var body: some View {
         HStack(spacing: 10) {
-            FxPanelToggle(icon: "sidebar.left", active: sidebarVisible, help: "Toggle sidebar") {
+            FxPanelToggle(icon: "sidebar.left", active: sidebarVisible, help: L10n.tr("Toggle sidebar")) {
                 withAnimation(.easeInOut(duration: 0.18)) { sidebarVisible.toggle() }
             }
             if !sidebarVisible {
                 FxLogoMark().transition(.opacity)
             }
             HStack(spacing: 8) {
-                Text("Typhoonminigen").font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxHdrMuted)
-                Text("/").font(.fx(12)).foregroundStyle(Color.fxHdrFaint)
+                if !compact {
+                    Text("Typhoonminigen").font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxHdrMuted)
+                    Text("/").font(.fx(12)).foregroundStyle(Color.fxHdrFaint)
+                }
                 Text(section).font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxHdrText)
             }
 
@@ -135,7 +136,7 @@ struct FxTitleBar<Trailing: View>: View {
         .padding(.leading, max(12, lightsMaxX + 10))   // fullscreen (0) → edge-hug like the right side
         .padding(.trailing, 12)
         .frame(height: 48)
-        .background(Color.fxHdrBg)
+        .modifier(FxChromeSurface(color: .fxHdrBg))
         .background(TrafficLightsInsetReader(maxX: $lightsMaxX))
         .overlay(alignment: .bottom) { Rectangle().fill(Color.fxHdrBorder).frame(height: 1) }
     }
@@ -152,7 +153,7 @@ private struct TrafficLightsInsetReader: NSViewRepresentable {
         v.onChange = { x in
             DispatchQueue.main.async {
                 if abs(maxX - x) > 0.5 {
-                    AppLog.info("Header: traffic-light inset measured \(Int(x))pt")
+                    AppLog.info("Header: traffic-light inset measured")
                     maxX = x
                 }
             }
@@ -204,10 +205,12 @@ private struct TrafficLightsInsetReader: NSViewRepresentable {
 /// Left navigation rail.
 struct FxSidebar: View {
     @Binding var section: AppSection
+    var compact = false
     /// Optional trailing accessory per item (live dot / count / cpu%).
     let tail: (AppSection) -> AnyView?
 
     var body: some View {
+        ScrollView(.vertical) {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 9) {
                 Text("T")
@@ -219,22 +222,25 @@ struct FxSidebar: View {
                                        startPoint: .topLeading, endPoint: .bottomTrailing),
                         in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
-                VStack(alignment: .leading, spacing: 1) {
+                if !compact { VStack(alignment: .leading, spacing: 1) {
                     Text("Typhoonminigen").font(.fx(13, weight: .semibold)).foregroundStyle(Color.fxText)
                     Text("FLUX.2 Klein · MLX").font(.fx(10, weight: .medium)).foregroundStyle(Color.fxText3)
-                }
+                } }
             }
             .padding(.top, 6).padding(.horizontal, 8).padding(.bottom, 12)
 
             ForEach(Array(AppSection.sidebarGroups.enumerated()), id: \.offset) { _, group in
-                Text(group.title)
+                if !compact { Text(group.title)
                     .font(.fx(10.5, weight: .semibold)).tracking(0.7)
                     .foregroundStyle(Color.fxText3)
                     .padding(.top, 10).padding(.horizontal, 9).padding(.bottom, 5)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Divider().overlay(Color.fxBorder).padding(.vertical, 7)
+                }
                 VStack(spacing: 2) {
                     ForEach(group.items) { item in
-                        NavItem(item: item, isActive: section == item, tail: tail(item)) {
+                        NavItem(item: item, isActive: section == item, compact: compact, tail: tail(item)) {
                             section = item
                         }
                     }
@@ -243,9 +249,11 @@ struct FxSidebar: View {
 
             Spacer()
         }
-        .padding(.horizontal, 10).padding(.vertical, 12)
-        .frame(width: 216)
-        .background(Color.fxSidebar)
+        .padding(.horizontal, compact ? 6 : 10).padding(.vertical, 12)
+        }
+        .scrollIndicators(.hidden)
+        .frame(width: compact ? 62 : 206)
+        .modifier(FxChromeSurface(color: .fxSidebar))
         .overlay(alignment: .trailing) { Rectangle().fill(Color.fxBorder).frame(width: 1) }
     }
 }
@@ -253,6 +261,7 @@ struct FxSidebar: View {
 private struct NavItem: View {
     let item: AppSection
     let isActive: Bool
+    var compact = false
     let tail: AnyView?
     let action: () -> Void
     @State private var hover = false
@@ -265,12 +274,16 @@ private struct NavItem: View {
                     .frame(width: 16)
                     .foregroundStyle(isActive ? Color.fxAccent : Color.fxText2)
                     .opacity(isActive ? 1 : 0.85)
-                Text(item.title)
+                if !compact { Text(item.title)
                     .font(.fx(13))
                     .foregroundStyle(isActive ? Color.fxText : Color.fxText2)
-                Spacer(minLength: 0)
-                if let tail { tail }
+                }
+                if !compact {
+                    Spacer(minLength: 0)
+                    if let tail { tail }
+                }
             }
+            .frame(maxWidth: .infinity)
             .padding(.vertical, 7).padding(.horizontal, 9)
             .background(
                 isActive ? Color.fxAccentSoft : (hover ? Color.fxHover : Color.clear),
@@ -287,12 +300,13 @@ private struct NavItem: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
-        .help(item.help)
+        .help(item.title + " — " + item.help)
+        .accessibilityLabel(item.title)
     }
 }
 
-/// Bottom status bar — build tag on the left, live telemetry stats on the
-/// right (same on every view; telemetry lives here permanently, not in the header).
+/// Bottom status bar — version tag and GitHub link on the left, live telemetry stats
+/// on the right (same on every view; telemetry lives here, not in the header).
 struct FxStatusBar<Trailing: View>: View {
     let version: String
     @ViewBuilder var trailing: () -> Trailing
@@ -304,20 +318,20 @@ struct FxStatusBar<Trailing: View>: View {
             // "support" link stays in the About window + Help, where people go looking for it.
             FxFooterLink(icon: "chevron.left.forwardslash.chevron.right", label: "GitHub",
                          url: "https://github.com/abgitdev/Typhoonminigen",
-                         help: "Open the project on GitHub")
+                         help: L10n.tr("Open the project on GitHub"))
                 .padding(.leading, 16)
             Spacer()
             HStack(spacing: 14) { trailing() }
         }
         .padding(.horizontal, 12)
         .frame(height: 28)
-        .background(Color.fxHdrBg)
+        .modifier(FxChromeSurface(color: .fxHdrBg))
         .overlay(alignment: .top) { Rectangle().fill(Color.fxHdrBorder).frame(height: 1) }
     }
 }
 
 /// Small clickable status-bar link (icon + label) → opens a URL in the browser.
-/// Muted like the build tag, amber on hover.
+/// Muted like the version tag, accent colour on hover.
 struct FxFooterLink: View {
     let icon: String
     let label: String

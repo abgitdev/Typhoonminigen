@@ -1,0 +1,21 @@
+diff --git a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+--- a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
++++ b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+@@ -1230,6 +1230,7 @@ public class Flux2Pipeline: @unchecked Sendable {
+                 }
+ 
+                 // Step 0: KV extraction pass
++                try Task.checkCancellation()
+                 let step0Start = Date()
+                 let sigma0 = scheduler.sigmas[0]
+                 let t0 = MLXArray([sigma0])
+@@ -1409,6 +1410,9 @@ public class Flux2Pipeline: @unchecked Sendable {
+ 
+             profiler.end("6. Denoising Loop")
+ 
++            // Stop an edit after its last settled denoising step too, before
++            // submitting the expensive final VAE decode.
++            try Task.checkCancellation()
+             // Decode final OUTPUT latents
+             profiler.start("7. VAE Decode")
+             var finalPatchified = LatentUtils.unpackSequenceToPatchified(

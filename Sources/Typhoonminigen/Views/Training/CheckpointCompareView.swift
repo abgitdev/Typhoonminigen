@@ -1,16 +1,14 @@
 import SwiftUI
 import AppKit
 
-// ============================================================
-//  Checkpoint compare matrix — the review heart of a finished run.
-//  One COLUMN per validation prompt, one ROW per checkpoint, and the
-//  engine's step-0 "no LoRA" baseline pinned as the top row (the engine
-//  renders every validation prompt once WITHOUT the adapter before a
-//  fresh training and writes them to outputDir/baseline/).
-//  Clicking any cell opens a lightbox where ↑/↓ scrub the SAME prompt
-//  through training time (same seed — only the training changed) and
-//  ←/→ move between prompts.
-// ============================================================
+// Checkpoint compare matrix for a finished run.
+// One COLUMN per validation prompt, one ROW per checkpoint, and the
+// engine's step-0 "no LoRA" baseline pinned as the top row (the engine
+// renders every validation prompt once WITHOUT the adapter before a
+// fresh training and writes them to outputDir/baseline/).
+// Clicking any cell opens a lightbox window where ↑/↓ scrub the SAME prompt
+// through training time (same seed — only the training changed) and
+// ←/→ move between prompts.
 
 /// Disk-scanned matrix of validation images. The engine's filename pattern is
 /// `prompt_{i}{_trigger}{_i2i}_{512x512|1024x1024}.png` inside `baseline/` and each
@@ -31,10 +29,12 @@ struct ValidationMatrix: Sendable {
     static func scan(run: TrainingRun) -> ValidationMatrix? {
         let fm = FileManager.default
         func images(in dir: URL) -> [Int: URL] {
+            guard (try? StoredPath.child(dir.lastPathComponent, in: run.outputDir)) != nil else { return [:] }
             guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return [:] }
             var out: [Int: URL] = [:]
             for f in files where f.pathExtension.lowercased() == "png" {
                 let name = f.lastPathComponent
+                guard (try? StoredPath.child(name, in: dir)) != nil else { continue }
                 guard name.hasPrefix("prompt_") else { continue }
                 guard let i = Int(name.dropFirst("prompt_".count).prefix(while: { $0.isNumber })) else { continue }
                 // When both 512 and 1024 renders exist for a prompt, keep the larger one.
@@ -46,11 +46,11 @@ struct ValidationMatrix: Sendable {
         var rows: [Row] = []
         let baseline = images(in: run.outputDir.appendingPathComponent("baseline"))
         if !baseline.isEmpty {
-            rows.append(Row(label: "No LoRA", step: nil, images: baseline))
+            rows.append(Row(label: L10n.tr("No LoRA"), step: nil, images: baseline))
         }
         for cp in run.runtime.checkpoints.sorted(by: { $0.step < $1.step }) {
             let imgs = images(in: run.outputDir.appendingPathComponent(cp.dirName))
-            if !imgs.isEmpty { rows.append(Row(label: "Step \(cp.step)", step: cp.step, images: imgs)) }
+            if !imgs.isEmpty { rows.append(Row(label: L10n.tr("Step \(cp.step)"), step: cp.step, images: imgs)) }
         }
         guard rows.contains(where: { $0.step != nil }) else { return nil }   // baseline alone isn't a comparison
         let indices = Set(rows.flatMap { $0.images.keys }).sorted()
@@ -60,8 +60,8 @@ struct ValidationMatrix: Sendable {
 }
 
 /// A cell address inside the matrix (row index × column position), presented as the lightbox item.
-/// The identity is CONSTANT: arrow-navigation mutates row/col in place, and a changing item id
-/// would make .sheet(item:) dismiss + re-present the sheet on every keystroke.
+/// The identity is CONSTANT: arrow-navigation mutates row/col in place, so the presented
+/// item keeps one identity while the user scrubs.
 struct CompareSelection: Identifiable, Equatable {
     var row: Int
     var col: Int      // position within promptIndices, NOT the raw prompt index
@@ -84,13 +84,13 @@ struct CheckpointCompareGrid: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Compare checkpoints").font(.fx(12, weight: .medium)).foregroundStyle(Color.fxText2)
+                Text(L10n.tr("Compare checkpoints")).font(.fx(12, weight: .medium)).foregroundStyle(Color.fxText2)
                 Spacer()
                 // Per-prompt seed overrides render THEIR seed, not the run seed — claiming one
                 // blanket number would break anyone trying to reproduce a column in Generate.
                 Text(run.params.validationPrompts.contains { $0.seed != nil }
-                     ? "same prompt · fixed seed per column — only the training differs"
-                     : "same prompt · same seed \(run.params.validationSeed) — only the training differs")
+                     ? L10n.tr("same prompt · fixed seed per column — only the training differs")
+                     : L10n.tr("same prompt · same seed \(run.params.validationSeed) — only the training differs"))
                     .font(.fxMono(10)).foregroundStyle(Color.fxText3)
             }
             ScrollView(.horizontal, showsIndicators: false) {
@@ -98,7 +98,7 @@ struct CheckpointCompareGrid: View {
                     GridRow {
                         Text("").frame(width: 74, alignment: .leading)
                         ForEach(Array(matrix.promptIndices.enumerated()), id: \.offset) { pos, idx in
-                            Text("P\(pos + 1)")
+                            Text(L10n.tr("P\(pos + 1)"))
                                 .font(.fxMono(10)).foregroundStyle(Color.fxText3)
                                 .frame(width: cell)
                                 .help(promptText(idx))
@@ -111,7 +111,7 @@ struct CheckpointCompareGrid: View {
                                     .font(.fxMono(10.5))
                                     .foregroundStyle(row.step == nil ? Color.fxText3 : Color.fxText2)
                                 if row.step != nil, run.publishedCheckpointStep == row.step {
-                                    Text("published").font(.fxMono(8.5)).foregroundStyle(Color.fxOk)
+                                    Text(L10n.tr("published")).font(.fxMono(8.5)).foregroundStyle(Color.fxOk)
                                 }
                             }
                             .frame(width: 74, alignment: .leading)
@@ -123,12 +123,13 @@ struct CheckpointCompareGrid: View {
                 }
             }
             if matrix.rows.first?.step == nil {
-                Text("Top row = the model WITHOUT your LoRA. If a checkpoint row looks the same, the LoRA hasn't learned your subject yet — compare its fine identity, not the general class.")
+                Text(L10n.tr("Top row = the model WITHOUT your LoRA. If a checkpoint row looks the same, the LoRA hasn't learned your subject yet — compare its fine identity, not the general class."))
                     .font(.fx(10.5)).foregroundStyle(Color.fxText3)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .sheet(item: $selection) { _ in
+        .imageWorkspaceWindow(item: $selection, title: L10n.tr("Checkpoint"),
+                              autosaveName: "checkpointCompare.windowFrame") { _ in
             CompareLightbox(run: run, matrix: matrix, selection: $selection,
                             promptText: promptText, hasWeights: hasWeights, onPublish: onPublish)
         }
@@ -140,7 +141,8 @@ struct CheckpointCompareGrid: View {
                 MatrixThumb(url: url, side: cell)
             }
             .buttonStyle(.plain)
-            .help("Click to zoom — ↑/↓ scrubs this prompt through the checkpoints")
+            .accessibilityLabel(L10n.tr("\(matrix.rows[row].label), prompt \(pos + 1)"))
+            .help(L10n.tr("Click to zoom — ↑/↓ scrubs this prompt through the checkpoints"))
         } else {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(Color.fxInset.opacity(0.5))
@@ -167,7 +169,12 @@ private struct MatrixThumb: View {
             .overlay { if let image { Image(nsImage: image).resizable().scaledToFill() } }
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.fxBorder, lineWidth: 1))
-            .task(id: url) { image = await WorkshopDatasetService.thumbnail(at: url, maxPixel: 160) }
+            .task(id: url) {
+                image = nil
+                let result = await WorkshopDatasetService.thumbnail(at: url, maxPixel: 160)
+                guard !Task.isCancelled else { return }
+                image = result
+            }
     }
 }
 
@@ -196,32 +203,53 @@ private struct CompareLightbox: View {
             ZStack {
                 Color.fxLogBg
                 if let image {
-                    Image(nsImage: image).resizable().scaledToFit().padding(10)
+                    ZoomableImageViewport(imageSize: image.viewportPixelSize) { size in
+                        Image(nsImage: image).resizable().interpolation(.high)
+                            .frame(width: size.width, height: size.height)
+                            .accessibilityLabel(L10n.tr("\(row.label), prompt \(sel.col + 1)"))
+                    }
+                    .id("\(sel.row)-\(sel.col)")
+                    .padding(10)
                 } else if url == nil {
-                    Text("No image for this prompt at \(row.label.lowercased()).")
+                    Text(L10n.tr("No image for this prompt at \(row.label.lowercased())."))
                         .font(.fx(12)).foregroundStyle(Color.fxText3)
                 } else {
                     ProgressView().controlSize(.small)
                 }
             }
-            .frame(minHeight: 420)
+            .frame(minHeight: 160, maxHeight: .infinity)
             Divider().overlay(Color.fxBorder)
             footer
         }
-        .frame(width: 640, height: 560)
-        .background(Color.fxBg)
+        .frame(minWidth: 520, minHeight: 420, maxHeight: .infinity)
+        .fxPageBackground()
         .focusable()
         .focusEffectDisabled()
         .focused($keysFocused)
         .onAppear { keysFocused = true }
-        .task(id: sel) {   // keyed on the VALUE — the id is deliberately constant (sheet identity)
+        .onDisappear { image = nil }
+        .task(id: sel) {   // keyed on the VALUE — `CompareSelection.id` is deliberately constant
             image = nil
-            if let url { image = await WorkshopDatasetService.thumbnail(at: url, maxPixel: 1200) }
+            let requested = sel
+            if let url {
+                let result = await WorkshopDatasetService.thumbnail(at: url, maxPixel: 1200)
+                guard !Task.isCancelled, requested == sel else { return }
+                image = result
+            }
         }
-        .onKeyPress(.upArrow)    { move(dRow: -1); return .handled }
-        .onKeyPress(.downArrow)  { move(dRow: +1); return .handled }
-        .onKeyPress(.leftArrow)  { move(dCol: -1); return .handled }
-        .onKeyPress(.rightArrow) { move(dCol: +1); return .handled }
+        .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow]) { press in
+            // Leave modifier commands to VoiceOver and other handlers. Native
+            // arrow events also carry numericPad flags, which must remain valid.
+            guard press.modifiers.intersection([.control, .option, .command]).isEmpty else { return .ignored }
+            switch press.key {
+            case .upArrow: move(dRow: -1)
+            case .downArrow: move(dRow: +1)
+            case .leftArrow: move(dCol: -1)
+            case .rightArrow: move(dCol: +1)
+            default: return .ignored
+            }
+            return .handled
+        }
     }
 
     private var footer: some View {
@@ -241,16 +269,17 @@ private struct CompareLightbox: View {
                 if hasWeights(step) {
                     let published = run.publishedCheckpointStep == step
                     Button { onPublish(step) } label: {
-                        Text(published ? "Republish" : "Publish this checkpoint")
+                        Text(published ? L10n.tr("Republish") : L10n.tr("Publish this checkpoint"))
                     }
                     .buttonStyle(FxSecondaryButtonStyle(height: 28, accentText: true))
                 } else {
-                    Text("preview only").font(.fxMono(10)).foregroundStyle(Color.fxText3)
-                        .help("Retention removed this checkpoint's weight files — it can't be published.")
+                    Text(L10n.tr("preview only")).font(.fxMono(10)).foregroundStyle(Color.fxText3)
+                        .help(L10n.tr("Retention removed this checkpoint's weight files — it can't be published."))
                 }
             }
             Button { selection = nil } label: { Image(systemName: "xmark") }
                 .buttonStyle(FxIconButtonStyle())
+                .accessibilityLabel(L10n.tr("Close checkpoint comparison"))
                 .keyboardShortcut(.cancelAction)
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
@@ -258,12 +287,12 @@ private struct CompareLightbox: View {
 
     private var stepperHint: some View {
         HStack(spacing: 4) {
-            Image(systemName: "arrow.up.arrow.down").font(.system(size: 8))
-            Text("checkpoints")
-            Image(systemName: "arrow.left.arrow.right").font(.system(size: 8))
-            Text("prompts")
+            Image(systemName: "arrow.up.arrow.down").font(.system(size: 8)).accessibilityHidden(true)
+            Text(L10n.tr("checkpoints"))
+            Image(systemName: "arrow.left.arrow.right").font(.system(size: 8)).accessibilityHidden(true)
+            Text(L10n.tr("prompts"))
         }
-        .font(.fxMono(9)).foregroundStyle(Color.fxText3.opacity(0.8))
+        .font(.fxMono(9)).foregroundStyle(Color.fxText3)
     }
 
     private func move(dRow: Int = 0, dCol: Int = 0) {

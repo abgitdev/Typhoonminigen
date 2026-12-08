@@ -1,0 +1,228 @@
+diff --git a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+--- a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
++++ b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+@@ -787,10 +787,17 @@
+         seed: UInt64?,
+         upsamplePrompt: Bool,
+         precomputedEmbeddings: MLXArray? = nil,
++        inpaintOptions: Flux2Inpaint.Options? = nil,
+         checkpointInterval: Int?,
+         onProgress: Flux2ProgressCallback?,
+         onCheckpoint: Flux2CheckpointCallback?
+     ) async throws -> Flux2GenerationResult {
++        if let inpaintOptions {
++            guard case .imageToImage(_, .some) = mode else {
++                throw Flux2Error.invalidConfiguration("Masked edit options require an image-to-image edit mask")
++            }
++            try inpaintOptions.validate(steps: steps, customSigmas: loraSchedulerOverrides?.customSigmas)
++        }
+         if case .imageToImage(let images, let mask) = mode, let mask {
+             guard images.count == 1, (model == .klein4B || model == .klein9B),
+                   images[0].width == mask.width, images[0].height == mask.height,
+@@ -1029,7 +1036,7 @@
+ 
+         case .imageToImage(let images, let editMask):
+             // === FLUX.2 IMAGE-TO-IMAGE MODE ===
+-            // Flux.2 uses CONDITIONING mode for all I2I:
++            // Ordinary Flux.2 I2I uses CONDITIONING mode:
+             // - Reference images are encoded and concatenated as context
+             // - Output starts from random noise (full denoising)
+             // - This is different from SD's "traditional" I2I with noise injection
+@@ -1042,27 +1049,39 @@
+             eval(patchifiedLatents)
+             Flux2Debug.log("Generated output noise latents: \(patchifiedLatents.shape)")
+ 
+-            let referenceLatents: MLXArray
+-            let referencePositionIds: MLXArray
++            let referenceLatents: MLXArray?
++            let referencePositionIds: MLXArray?
++            var editSource: MLXArray?
+             if editMask != nil {
+-                // Klein inpaint conditions on the SAME source encoding that is
+-                // restored between steps. Separate native-size reference tokens
+-                // would describe a different spatial grid from the edited output.
++                // Encode once on the output grid for source restoration. Reference
++                // conditioning is independent: removal/replacement can omit the
++                // source object from reference tokens while retaining its context.
+                 let source = preprocessImageForVAE(images[0], targetHeight: validHeight, targetWidth: validWidth)
+                 let encoded = vae!.encode(source, samplePosterior: false)
+                 let normalized = LatentUtils.normalizeLatentsWithBatchNorm(
+                     LatentUtils.packLatentsToPatchified(encoded),
+                     runningMean: vae!.batchNormRunningMean, runningVar: vae!.batchNormRunningVar)
+-                referenceLatents = LatentUtils.packPatchifiedToSequence(normalized)
+-                referencePositionIds = LatentUtils.generateSingleReferenceImagePositionIDs(
+-                    latentHeight: validHeight / 16, latentWidth: validWidth / 16, imageIndex: 0)
++                editSource = LatentUtils.packPatchifiedToSequence(normalized)
++                eval(editSource!)
++                if inpaintOptions?.sourceAsReference ?? true {
++                    referenceLatents = editSource
++                    referencePositionIds = LatentUtils.generateSingleReferenceImagePositionIDs(
++                        latentHeight: validHeight / 16, latentWidth: validWidth / 16, imageIndex: 0)
++                } else {
++                    referenceLatents = nil
++                    referencePositionIds = nil
++                }
+             } else {
+                 // Ordinary I2I retains its independent reference resolution policy.
+                 (referenceLatents, referencePositionIds) = try encodeReferenceImages(
+                     images, height: validHeight, width: validWidth)
+             }
+-            eval(referenceLatents)
+-            Flux2Debug.log("Encoded \(images.count) reference images: latents \(referenceLatents.shape), posIds \(referencePositionIds.shape)")
++            if let referenceLatents, let referencePositionIds {
++                eval(referenceLatents)
++                Flux2Debug.log("Encoded \(images.count) reference images: latents \(referenceLatents.shape), posIds \(referencePositionIds.shape)")
++            } else {
++                Flux2Debug.log("Masked edit: source restoration without source reference tokens")
++            }
+ 
+             // Pack output latents to sequence format
+             var packedOutputLatents = LatentUtils.packPatchifiedToSequence(patchifiedLatents)
+@@ -1073,12 +1092,8 @@
+             // every Euler step (including sigma=0 on the final step). The same fixed
+             // noise is reused; ordinary I2I remains unchanged when mask is nil.
+             let editNoise = packedOutputLatents
+-            var editSource: MLXArray?
+             var editWeights: MLXArray?
+             if let editMask {
+-                // Reuse the deterministic output-sized encoding, as in Klein's
+-                // prepare_latents -> prepare_image_latents reference path.
+-                editSource = referenceLatents
+                 editWeights = try Flux2Inpaint.maskWeights(editMask, width: validWidth / 16, height: validHeight / 16)
+                 eval(editSource!, editWeights!)
+                 MemoryConfig.clearCache()
+@@ -1093,23 +1108,27 @@
+                 width: validWidth
+             )
+ 
+-            // Concatenate reference latents to output latents for transformer input
+-            // [1, output_seq, 128] + [1, ref_seq, 128] -> [1, total_seq, 128]
+-            let combinedLatents = concatenated([packedOutputLatents, referenceLatents], axis: 1)
+-            Flux2Debug.log("Combined latents (output + refs): \(combinedLatents.shape)")
+-            _ = combinedLatents  // Used for documentation
+-
+             // Concatenate position IDs: output IDs + reference IDs
+             // Output IDs are [output_seq, 4], reference IDs are [ref_seq, 4]
+-            let combinedImageIds = concatenated([outputImageIds, referencePositionIds], axis: 0)
++            let combinedImageIds = referencePositionIds.map {
++                concatenated([outputImageIds, $0], axis: 0)
++            } ?? outputImageIds
+             Flux2Debug.log("Combined image IDs: \(combinedImageIds.shape)")
+ 
+-            // Setup scheduler for FULL denoising (no timestep skip in Flux.2 I2I)
+-            // Check for custom sigmas from LoRA (e.g., Turbo LoRAs)
+-            if let customSigmas = loraSchedulerOverrides?.customSigmas {
++            // Masked Modify slices the schedule and starts from the source at its
++            // first shifted sigma. Ordinary I2I and omitted options retain full noise.
++            if let inpaintOptions {
++                try Flux2Inpaint.configureScheduler(scheduler, steps: steps, imageSeqLen: outputSeqLen,
++                    options: inpaintOptions, customSigmas: loraSchedulerOverrides?.customSigmas)
++            } else if let customSigmas = loraSchedulerOverrides?.customSigmas {
+                 scheduler.setCustomSigmas(customSigmas)
+             } else {
+                 scheduler.setTimesteps(numInferenceSteps: steps, imageSeqLen: outputSeqLen, strength: 1.0)
++            }
++            if inpaintOptions != nil, let editSource {
++                packedOutputLatents = Flux2Inpaint.initialSample(source: editSource, noise: editNoise,
++                    firstSigma: scheduler.initialSigma)
++                eval(packedOutputLatents)
+             }
+ 
+             let effectiveSteps = scheduler.sigmas.count - 1
+@@ -1130,7 +1149,7 @@
+                 // Steps 1+: Reuse cached KV (no reference re-processing, ~2.66x speedup)
+                 Flux2Debug.log("Using KV-cached denoising (\(effectiveSteps) steps, ~2.66x speedup)")
+ 
+-                guard let transformer = transformer else {
++                guard let transformer = transformer, let referenceLatents, let referencePositionIds else {
+                     throw Flux2Error.generationCancelled
+                 }
+ 
+@@ -1233,7 +1252,9 @@
+                 let t = MLXArray([sigma])
+ 
+                 // Concatenate current output latents with reference latents for this step
+-                let inputLatents = concatenated([packedOutputLatents, referenceLatents], axis: 1)
++                let inputLatents = referenceLatents.map {
++                    concatenated([packedOutputLatents, $0], axis: 1)
++                } ?? packedOutputLatents
+ 
+                 // Check transformer is still loaded (may be unloaded during cancellation)
+                 guard let transformer = transformer else {
+diff --git a/Sources/Flux2Core/Pipeline/Flux2Inpaint.swift b/Sources/Flux2Core/Pipeline/Flux2Inpaint.swift
+--- a/Sources/Flux2Core/Pipeline/Flux2Inpaint.swift
++++ b/Sources/Flux2Core/Pipeline/Flux2Inpaint.swift
+@@ -5,6 +5,73 @@
+ /// Flow-matching source restoration, as used by Diffusers' Klein inpaint pipeline.
+ /// This constrains latent context; exact preservation requires a final pixel composite.
+ public enum Flux2Inpaint {
++    /// Settings for masked distilled Klein editing. Omitted options retain the
++    /// original full-noise, source-reference path.
++    public struct Options: Sendable, Equatable {
++        /// The source always restores the unselected latents. This controls only
++        /// whether it is also supplied as reference tokens to the transformer.
++        public let sourceAsReference: Bool
++        /// Fraction of the denoising schedule to retain, rounded down to whole
++        /// steps. The initial noise level comes from that schedule, not this value.
++        public let strength: Float
++
++        public init(sourceAsReference: Bool = true, strength: Float = 1.0) {
++            self.sourceAsReference = sourceAsReference
++            self.strength = strength
++        }
++
++        func validate(steps: Int, customSigmas: [Float]? = nil) throws {
++            guard strength.isFinite, strength > 0, strength <= 1, steps > 0 else {
++                throw Flux2Error.invalidConfiguration("Masked edit strength must be finite and in (0, 1], with positive denoising steps")
++            }
++            if let customSigmas {
++                _ = try Flux2Inpaint.editSchedule(customSigmas, strength: strength)
++            } else if Int(Float(steps) * strength) < 1 {
++                throw Flux2Error.invalidConfiguration("Masked edit strength must retain at least one denoising step")
++            }
++        }
++    }
++
++    /// Initialize Modify from the source at the actual first shifted sigma.
++    /// At sigma=1, retain the original noise array and full-noise baseline.
++    public static func initialSample(source: MLXArray, noise: MLXArray,
++                                     firstSigma: Float) -> MLXArray {
++        if firstSigma == 1 { return noise }
++        return (1 - firstSigma) * source + firstSigma * noise
++    }
++
++    /// Keep scheduler slicing and source initialization on the same schedule.
++    /// Existing non-masked callers continue to configure their scheduler directly.
++    static func configureScheduler(_ scheduler: FlowMatchEulerScheduler, steps: Int,
++                                   imageSeqLen: Int, options: Options,
++                                   customSigmas: [Float]? = nil) throws {
++        try options.validate(steps: steps, customSigmas: customSigmas)
++        if let customSigmas {
++            scheduler.setCustomSigmas(try editSchedule(customSigmas, strength: options.strength))
++        } else {
++            scheduler.setTimesteps(numInferenceSteps: steps, imageSeqLen: imageSeqLen,
++                                   strength: options.strength)
++        }
++    }
++
++    private static func editSchedule(_ customSigmas: [Float], strength: Float) throws -> [Float] {
++        guard !customSigmas.isEmpty, customSigmas.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }) else {
++            throw Flux2Error.invalidConfiguration("Masked edit custom sigmas must be finite and in [0, 1]")
++        }
++        var schedule = customSigmas
++        if schedule.last != 0 { schedule.append(0) }
++        guard schedule.count > 1,
++              zip(schedule, schedule.dropFirst()).allSatisfy({ $0.0 > $0.1 }) else {
++            throw Flux2Error.invalidConfiguration("Masked edit custom sigmas must decrease strictly to zero")
++        }
++        let count = schedule.count - 1
++        let retainedSteps = Int(Float(count) * strength)
++        guard retainedSteps >= 1 else {
++            throw Flux2Error.invalidConfiguration("Masked edit strength must retain at least one denoising step")
++        }
++        return Array(schedule[(count - retainedSteps)...])
++    }
++
+     public static func restoreOutside(sample: MLXArray, source: MLXArray, noise: MLXArray,
+                                       mask: MLXArray, nextSigma: Float) -> MLXArray {
+         let background = (1 - nextSigma) * source + nextSigma * noise

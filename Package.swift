@@ -3,16 +3,14 @@ import PackageDescription
 
 let package = Package(
     name: "Typhoonminigen",
+    defaultLocalization: "en",
     platforms: [
         .macOS(.v14) // matches flux-2-swift-mlx engine floor
     ],
     dependencies: [
         // FLUX.2 Klein engine (Flux2Core + FluxTextEncoders).
-        // LOCAL FORK = upstream v2.4.0 + the two patches vendored in patches/ (applied in order):
-        //   0001 — RoPE-cache collision fix (Flux2RoPE.cacheKey keyed by grid extents, not just
-        //          sequence length — a length-only key made any render whose size TRANSPOSES the
-        //          previous one collapse into repeated bands; 1312×736 ⇄ 736×1312).
-        //   0002 — LoRA training: DOP caption preservation + resume range guard.
+        // LOCAL FORK = upstream v2.4.0 + the patches vendored in patches/, applied in order
+        // (the README build section summarises what they change).
         // Clone lives in ../flux-2-swift-mlx-patched (the README build section shows the exact
         // setup); revert to the URL pin below once upstream ships the fixes.
         //   .package(url: "https://github.com/VincentGourbin/flux-2-swift-mlx.git", exact: "2.4.0"),
@@ -37,8 +35,19 @@ let package = Package(
             path: "Sources/Typhoonminigen",
             resources: [
                 // Bundled Library scene preview thumbnails (one downscaled hero per recipe id).
-                .copy("Resources/ScenePreviews")
-            ]
+                .copy("Resources/ScenePreviews"),
+                .copy("Resources/ImportedPresets"),
+                .process("Resources/Localization"),
+                .process("Resources/ModelSources"),
+                .process("Resources/BuildIdentity.json"),
+                .copy("Resources/ThirdPartyNotices")
+            ],
+            plugins: [.plugin(name: "TyphoonBuildSafety")]
+        ),
+        .plugin(
+            name: "TyphoonBuildSafety",
+            capability: .buildTool(),
+            path: "Plugins/TyphoonBuildSafety"
         )
     ]
 )

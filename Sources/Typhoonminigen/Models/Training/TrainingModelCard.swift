@@ -6,6 +6,10 @@ import Foundation
 /// published adapter, not be referenced. One card per library file, replaced on republish
 /// (mirrors the one-published-LoRA-per-run semantics).
 struct TrainingModelCard: Codable, Sendable {
+    var provenance: TrainingProvenance? = nil
+    var inputReceipts: [TrainingExecutionReceipt]? = nil
+    var adapterSHA256: String? = nil
+    var sourceAdapterSHA256: String? = nil
     struct ValidationEntry: Codable, Sendable {
         var fileName: String     // image file inside the card folder (copied at publish)
         var prompt: String       // resolved prompt text — trigger placed exactly as trained
@@ -39,41 +43,66 @@ struct TrainingModelCard: Codable, Sendable {
 /// validation PNGs). Plain static file IO — cards are KBs of JSON plus a handful of small PNGs.
 /// The dot-prefixed folder is invisible to `LoRAStore.discover()`.
 enum ModelCardStore {
-    static func dir(forLibraryFile name: String) -> URL {
-        AppPaths.loraCards.appendingPathComponent(name, isDirectory: true)
+    static func dir(forLibraryFile name: String, root: URL = AppPaths.loraCards) -> URL {
+        StoredPath.displayURL(for: name, in: root)
     }
-
-    static func cardURL(forLibraryFile name: String) -> URL {
-        dir(forLibraryFile: name).appendingPathComponent("card.json")
+    static func exists(forLibraryFile name: String) -> Bool { load(forLibraryFile: name) != nil }
+    static func load(forLibraryFile name: String, root: URL = AppPaths.loraCards) -> TrainingModelCard? {
+        guard let folder = try? StoredPath.child(name, in: root),
+              let file = try? StoredPath.child("card.json", in: folder),
+              let data = try? Data(contentsOf: file),
+              let card = try? JSONDecoder().decode(TrainingModelCard.self, from: data),
+              card.libraryFileName == name, UUID(uuidString: card.runID) != nil,
+              card.validation.allSatisfy({ StoredPath.isComponent($0.fileName) && (try? StoredPath.child($0.fileName, in: folder)) != nil }) else { return nil }
+        return card
     }
-
-    static func exists(forLibraryFile name: String) -> Bool {
-        FileManager.default.fileExists(atPath: cardURL(forLibraryFile: name).path)
-    }
-
-    static func load(forLibraryFile name: String) -> TrainingModelCard? {
-        guard let data = try? Data(contentsOf: cardURL(forLibraryFile: name)) else { return nil }
-        return try? JSONDecoder().decode(TrainingModelCard.self, from: data)
-    }
-
-    /// Write the card + copy its validation images in. REPLACES any previous card for the same
-    /// library file (republish semantics). File IO — call OFF the main actor.
-    static func write(_ card: TrainingModelCard, copyingImages images: [(source: URL, fileName: String)]) throws {
+    /// Complete staging card is installed only after every image copy and JSON write succeeds.
+    /// A failed republish leaves the old model card intact and reports the failure.
+    static func write(_ card: TrainingModelCard, copyingImages images: [(source: URL, fileName: String)],
+                      root: URL = AppPaths.loraCards) throws {
+        let operation = try AppOperationGate.shared.beginOperation(); defer { operation.finish() }
         let fm = FileManager.default
-        let folder = dir(forLibraryFile: card.libraryFileName)
-        try? fm.removeItem(at: folder)
-        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        for img in images {
-            try? fm.copyItem(at: img.source, to: folder.appendingPathComponent(img.fileName))
-        }
-        let data = try JSONEncoder().encode(card)
-        try data.write(to: folder.appendingPathComponent("card.json"), options: .atomic)
+        let folder = try StoredPath.child(card.libraryFileName, in: root)
+        guard UUID(uuidString: card.runID) != nil,
+              card.validation.allSatisfy({ StoredPath.isComponent($0.fileName) }),
+              Set(card.validation.map(\.fileName)) == Set(images.map(\.fileName)),
+              images.allSatisfy({ StoredPath.isComponent($0.fileName) }) else { throw StoredPath.Failure.invalidName }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let lock = try StorageFileLock.acquire(at: root.appendingPathComponent(".cards.lock")); defer { lock.unlock() }
+        recoverInterruptedWrites(in: root)
+        let staging = root.appendingPathComponent(".card-\(UUID().uuidString)", isDirectory: true)
+        let backup = root.appendingPathComponent(".previous-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: staging) }
+        for img in images { try SingleFileMaterializer.copyBytes(from: img.source, to: try StoredPath.child(img.fileName, in: staging)) }
+        try PreservedJSON.encode(card, at: folder.appendingPathComponent("card.json")).write(to: staging.appendingPathComponent("card.json"), options: .atomic)
+        let replacing = fm.fileExists(atPath: folder.path)
+        if replacing { try fm.moveItem(at: folder, to: backup) }
+        do { try fm.moveItem(at: staging, to: folder) }
+        catch { if replacing { try fm.moveItem(at: backup, to: folder) }; throw error }
+        // The new card is installed: a failed cleanup must not report the publish as failed.
+        if replacing, (try? fm.removeItem(at: backup)) == nil { AppLog.error("Previous model card could not be removed") }
     }
 
-    /// Remove an adapter's card folder — called when the adapter is deleted or replaced by a
-    /// different file under the same name (a new adapter must not inherit a stale card).
-    static func delete(forLibraryFile name: String) {
-        try? FileManager.default.removeItem(at: dir(forLibraryFile: name))
+    /// Folders left by a write that ended early (crash or force quit) or whose cleanup failed:
+    /// `.card-<UUID>` staging is incomplete and removed; a `.previous-<UUID>` backup is put back
+    /// when its card's folder is missing (the swap was interrupted), else removed. Both can hold
+    /// a card's trigger, run and workshop names and prompts. Call under `.cards.lock`.
+    private static func recoverInterruptedWrites(in root: URL) {
+        let fm = FileManager.default
+        for entry in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
+            let name = entry.lastPathComponent
+            let isStaging = name.hasPrefix(".card-") && UUID(uuidString: String(name.dropFirst(".card-".count))) != nil
+            let isBackup = name.hasPrefix(".previous-") && UUID(uuidString: String(name.dropFirst(".previous-".count))) != nil
+            guard isStaging || isBackup else { continue }
+            if isBackup,
+               let data = try? Data(contentsOf: entry.appendingPathComponent("card.json")),
+               let card = try? JSONDecoder().decode(TrainingModelCard.self, from: data),
+               let folder = try? StoredPath.child(card.libraryFileName, in: root),
+               !fm.fileExists(atPath: folder.path),
+               (try? fm.moveItem(at: entry, to: folder)) != nil { continue }
+            if (try? fm.removeItem(at: entry)) == nil { AppLog.error("Model card residue could not be removed") }
+        }
     }
 
     // MARK: card.html (export package)

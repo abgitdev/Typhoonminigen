@@ -15,53 +15,51 @@ final class CustomPresetStore {
     static let shared = CustomPresetStore()
 
     private(set) var items: [CustomPreset] = []
-    /// Built-in chips the user chose to hide (id set; built-ins live in code, so "delete" = hide).
     private(set) var hiddenIDs: Set<String> = []
-    private var fileURL: URL { AppPaths.appSupport.appendingPathComponent("custom-presets.json") }
-    private static let hiddenKey = "hiddenPresetIDs"
-
-    init() {
-        // Per-record salvage + timestamped keep-3 quarantine (CustomStoreJSON.load, in
-        // CustomRecipeStore.swift) — the old whole-array decode wiped every chip over one
-        // malformed record, and its single fixed-name backup was clobbered by the next event.
-        items = CustomStoreJSON.load([CustomPreset].self, from: fileURL, label: "custom-presets")
-        hiddenIDs = Set(UserDefaults.standard.array(forKey: Self.hiddenKey) as? [String] ?? [])
+    private var rawLastError: String?
+    private(set) var lastErrorMessage: L10n.Message?
+    var lastError: String? {
+        get { lastErrorMessage.map(L10n.tr) ?? rawLastError }
+        set { rawLastError = newValue; lastErrorMessage = nil }
     }
-
-    func hide(_ id: String) {
-        hiddenIDs.insert(id)
-        UserDefaults.standard.set(Array(hiddenIDs), forKey: Self.hiddenKey)
+    private func setLastError(_ message: L10n.Message) { rawLastError = nil; lastErrorMessage = message }
+    private let fileURL: URL
+    private let hiddenURL: URL
+    private let legacyHidden: Set<String>
+    private let checkpoint: (String) throws -> Void
+    init(fileURL: URL = AppPaths.appSupport.appendingPathComponent("custom-presets.json"),
+         defaults: UserDefaults = AppRuntime.defaults, checkpoint: @escaping (String) throws -> Void = { _ in }) {
+        self.fileURL = fileURL; self.hiddenURL = fileURL.deletingLastPathComponent().appendingPathComponent("custom-preset-visibility.json")
+        self.checkpoint = checkpoint
+        legacyHidden = Set(defaults.array(forKey: "hiddenPresetIDs") as? [String] ?? [])
+        do {
+            items = try StoredJSON.read([CustomPreset].self, at: fileURL, fallback: [])
+                .filter { $0.id.hasPrefix("custom.") && StoredPath.isComponent($0.id) }
+            hiddenIDs = try StoredJSON.read(Set<String>.self, at: hiddenURL, fallback: legacyHidden)
+        } catch { setLastError(L10n.errorMessage(error)) }
     }
-
-    func unhideAll(in category: PromptPresetCategory) {
-        hiddenIDs.subtract(PromptPresets.presets(for: category).map(\.id))
-        UserDefaults.standard.set(Array(hiddenIDs), forKey: Self.hiddenKey)
+    @discardableResult private func editHidden(_ edit: (inout Set<String>) -> Void) -> Bool {
+        do {
+            hiddenIDs = try StoredJSON.mutate(at: hiddenURL, fallback: legacyHidden, checkpoint: checkpoint) { ids in edit(&ids); return [] }
+            lastError = nil; return true
+        } catch { setLastError(L10n.errorMessage(error)); return false }
     }
-
-    /// Un-hide a specific chip set — applying a LOOK bundle restores its hidden chips
-    /// (a hidden id is filtered out of the prompt assembly, so it must come back).
-    func unhide(_ ids: some Sequence<String>) {
-        hiddenIDs.subtract(ids)
-        UserDefaults.standard.set(Array(hiddenIDs), forKey: Self.hiddenKey)
+    @discardableResult func hide(_ id: String) -> Bool { editHidden { $0.insert(id) } }
+    @discardableResult func unhideAll(in category: PromptPresetCategory) -> Bool {
+        editHidden { $0.subtract(PromptPresets.presets(for: category).map(\.id)) }
     }
-
+    @discardableResult func unhide(_ ids: some Sequence<String>) -> Bool { editHidden { $0.subtract(ids) } }
     func hiddenCount(in category: PromptPresetCategory) -> Int {
         PromptPresets.presets(for: category).filter { hiddenIDs.contains($0.id) }.count
     }
-
-    /// Drop all in-memory custom chips + hidden-chip state. Called by "Remove all data" so the live
-    /// UI can't keep showing — or re-saving — chips whose backing JSON + UserDefaults were just
-    /// wiped. Deliberately does NOT re-persist: the wipe already cleared both backing stores.
-    func reset() {
-        items = []
-        hiddenIDs = []
-    }
-
-    @discardableResult
-    private func persist() -> Bool {
-        guard let data = try? JSONEncoder().encode(items) else { return false }
-        do { try data.write(to: fileURL, options: .atomic); return true }
-        catch { return false }
+    private func mutate(_ edit: (inout [CustomPreset]) -> Void) -> Bool {
+        do {
+            items = try StoredJSON.mutate(at: fileURL, fallback: [CustomPreset](), checkpoint: checkpoint) { records in
+                guard records.allSatisfy({ $0.id.hasPrefix("custom.") && StoredPath.isComponent($0.id) }) else { throw StoredJSON.Failure.invalidRecord }
+                edit(&records); return []
+            }
+            lastError = nil; return true
+        } catch { setLastError(L10n.errorMessage(error)); return false }
     }
 
     /// User chips of one category, as regular chips (label = trimmed phrase excerpt).
@@ -76,23 +74,12 @@ final class CustomPresetStore {
         items.first { $0.id == id }.flatMap { PromptPresetCategory(rawValue: $0.category) }
     }
 
-    func add(phrase: String, to category: PromptPresetCategory) {
-        let t = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
-        items.append(CustomPreset(id: "custom.\(UUID().uuidString)", phrase: t, category: category.rawValue))
-        if persist() {
-            AppLog.info("Custom preset added (\(category.rawValue)): \(t.prefix(40))")
-        } else {
-            // Don't claim success the relaunch will silently contradict — the chip works this
-            // session but won't survive a restart.
-            AppLog.error("Custom preset NOT saved (write failed) — it will be lost on relaunch: \(t.prefix(40))")
-        }
+    @discardableResult func add(phrase: String, to category: PromptPresetCategory) -> Bool {
+        let text = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        return mutate { $0.append(CustomPreset(id: "custom.\(UUID().uuidString)", phrase: text, category: category.rawValue)) }
     }
-
-    func remove(_ id: String) {
-        items.removeAll { $0.id == id }
-        if !persist() { AppLog.error("Custom preset removal not persisted — it may reappear on relaunch") }
-    }
+    @discardableResult func remove(_ id: String) -> Bool { mutate { $0.removeAll { $0.id == id } } }
 }
 
 /// Single lookup surface over BUILT-IN + CUSTOM chips — the UI and the prompt assembly go

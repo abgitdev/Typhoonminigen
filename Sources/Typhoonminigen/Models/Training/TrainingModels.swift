@@ -1,18 +1,14 @@
 import Foundation
 
-// ============================================================
-//  LoRA Training data model — pure Foundation (no engine import) so the
-//  persistence layer stays decoupled from Flux2Core types, exactly like
-//  `Generation`. Two levels, mirroring FluxForge's "atelier":
+// LoRA training data model — pure Foundation (no engine import) so the persistence layer
+// stays decoupled from Flux2Core types, like `Generation`. Two levels:
 //
-//    Workshop  — a reusable concept container (name, trigger, description,
-//                the image set). Edited freely.
-//    TrainingRun — an IMMUTABLE snapshot "forged" from a Workshop: it freezes
-//                the trigger + image/caption set + every hyperparameter at
-//                forge time, then carries the live run state. Named "Run" (the
-//                UI calls it a "Session") to avoid clashing with the engine's
-//                own `Flux2Core.TrainingSession` controller type.
-// ============================================================
+//   Workshop    — a reusable concept container (name, trigger, description, the image set).
+//                 Edited freely.
+//   TrainingRun — an IMMUTABLE snapshot "forged" from a Workshop: it freezes the trigger +
+//                 image/caption set + every hyperparameter at forge time, then carries the
+//                 live run state. Named "Run" (the UI calls it a "Session") to avoid clashing
+//                 with the engine's own `Flux2Core.TrainingSession` controller type.
 
 // MARK: - Concept
 
@@ -28,16 +24,16 @@ enum ConceptType: String, Codable, Sendable, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .person: return "Person"
-        case .pet:    return "Pet / animal"
-        case .object: return "Object / product"
-        case .style:  return "Art style"
+        case .person: return L10n.tr("Person")
+        case .pet:    return L10n.tr("Pet / animal")
+        case .object: return L10n.tr("Object / product")
+        case .style:  return L10n.tr("Art style")
         }
     }
 
     /// Differential Output Preservation preserves a whole CLASS (e.g. "a person") while learning one
     /// specific instance — valuable for people and animals so the class doesn't collapse into your
-    /// subject. A unique object/product or an art style don't need it (matches FluxForge's analysis).
+    /// subject. A unique object/product or an art style don't need it.
     var recommendsDOP: Bool { self == .person || self == .pet }
 
     /// Default class word that replaces the trigger in the preservation loss.
@@ -81,12 +77,13 @@ struct TrainingImageRef: Codable, Identifiable, Sendable, Hashable {
 /// A reusable training concept. Sessions are forged from it; editing it later
 /// does NOT change already-forged runs (snapshot-on-forge).
 struct Workshop: Codable, Identifiable, Sendable, Hashable {
+    var storageRevision: UInt64? = nil
     let id: UUID
     var name: String
     var conceptDescription: String       // AI-analyzed → recommends trigger + params
     var triggerWord: String              // single word, no spaces
     var conceptType: ConceptType
-    var coverImageFileName: String?      // a chosen image used as the card cover / VLM eval ref
+    var coverImageFileName: String?      // the image the user marked as the workshop's reference
     /// Custom VLM instruction for auto-captioning (sent as the system prompt). nil/empty → the
     /// concept-type preset (`DescribeService.captionInstruction(for:)`). Optional so workshops
     /// persisted before this field keep decoding.
@@ -121,12 +118,12 @@ struct Workshop: Codable, Identifiable, Sendable, Hashable {
 
     /// On-disk folder that holds this workshop's imported images.
     var imagesDir: URL {
-        AppPaths.trainingWorkshopsDir.appendingPathComponent(id.uuidString, isDirectory: true)
-            .appendingPathComponent("images", isDirectory: true)
+        let folder = StoredPath.displayURL(for: id.uuidString, in: AppPaths.trainingWorkshopsDir)
+        return StoredPath.displayURL(for: "images", in: folder)
     }
 
     func imageURL(_ ref: TrainingImageRef) -> URL {
-        imagesDir.appendingPathComponent(ref.fileName)
+        StoredPath.displayURL(for: ref.fileName, in: imagesDir)
     }
 }
 
@@ -153,15 +150,15 @@ struct ValidationPrompt: Codable, Identifiable, Sendable, Hashable {
 }
 
 /// Timestep-sampling strategy. Our OWN Codable enum (not the engine type) so persisted runs
-/// can't break if the engine renames a raw value; Chunk 2 maps it to the engine's
-/// `SimpleLoRAConfig.TimestepSamplingMode` explicitly. The case set matches that enum exactly
+/// can't break if the engine renames a raw value; `TrainingService` maps it to the engine's
+/// `SimpleLoRAConfig.TimestepSamplingMode` by raw value. The case set matches that enum exactly
 /// ({uniform, content, style, balanced} — the GUI path has no logit-normal / flux-shift).
 enum TimestepSamplingChoice: String, Codable, Sendable, CaseIterable {
     case uniform, content, style, balanced
 }
 
 /// Loss-weighting strategy. Own Codable enum for the same reason. Maps to
-/// `SimpleLoRAConfig.LossWeightingMode` ({none, bellShaped}) in Chunk 2.
+/// `SimpleLoRAConfig.LossWeightingMode` ({none, bellShaped}).
 enum LossWeightingChoice: String, Codable, Sendable, CaseIterable {
     case none, bellShaped
 }
@@ -178,8 +175,8 @@ struct TrainingParams: Codable, Sendable, Hashable {
     var maxSteps: Int                   // SimpleLoRAConfig.maxSteps
     var batchSize: Int                  // SimpleLoRAConfig.batchSize
     var gradientAccumulationSteps: Int  // SimpleLoRAConfig.gradientAccumulationSteps (effective batch = batch × accum)
-    /// Resolution used when PRE-ENCODING latents — NOT a SimpleLoRAConfig field. Chunk 3 must pass
-    /// this as the `maxResolution:` argument to `prepareTrainingDataMemoryOptimized`, or the cap is
+    /// Resolution used when PRE-ENCODING latents — NOT a SimpleLoRAConfig field. It must be passed
+    /// as the `maxResolution:` argument to `prepareTrainingDataMemoryOptimized`, or the cap is
     /// silently ignored and full-res images OOM during backprop.
     var maxResolution: Int
     var saveEveryNSteps: Int            // SimpleLoRAConfig.saveEveryNSteps
@@ -205,7 +202,7 @@ struct TrainingParams: Codable, Sendable, Hashable {
     var flipAugment: Bool? = nil
 
     /// Engine-aligned defaults for a tier + concept (see SimpleLoRAConfig defaults).
-    static func defaults(tier: String, conceptType: ConceptType, triggerWord: String) -> TrainingParams {
+    static func defaults(tier: String, conceptType: ConceptType) -> TrainingParams {
         return TrainingParams(
             tier: tier,
             rank: 32,
@@ -213,8 +210,8 @@ struct TrainingParams: Codable, Sendable, Hashable {
             learningRate: 1e-4,
             weightDecay: 1e-4,
             // Engine author's canonical SUBJECT recipe (cat_toy_klein4b.yaml + docs/examples/TRAINING_GUIDE.md):
-            // ~250 steps is "sufficient for subject LoRAs" (his run: best loss @ step 244, ~75 min) — 2000
-            // overshoots and risks memorizing a generic shape + washing out the trigger. 512 is his reliable
+            // ~250 steps is "sufficient for subject LoRAs" (reference run: best loss @ step 244, ~75 min) — 2000
+            // overshoots and risks memorizing a generic shape + washing out the trigger. 512 is the reliable
             // resolution ceiling (768 fits but is much slower on the 32 GB M4). Save often so several mid-run
             // checkpoints exist to hand-pick (the final / lowest-loss one is often NOT the best).
             maxSteps: 300,
@@ -224,8 +221,8 @@ struct TrainingParams: Codable, Sendable, Hashable {
             saveEveryNSteps: 100,
             timestepSampling: .balanced,
             lossWeighting: .bellShaped,
-            // MANDATORY on both tiers — without it the 4B training graph OOM'd to 76 GB on the 32 GB M4
-            // (verified). With it, peak dropped to 22 GB. Never default this to false.
+            // MANDATORY on both tiers — without it the 4B training graph OOMs at 76 GB on a 32 GB M4;
+            // with it, peak is 22 GB. Never default this to false.
             gradientCheckpointing: true,
             dopEnabled: conceptType.recommendsDOP,
             dopClass: conceptType.dopClass,
@@ -259,15 +256,15 @@ enum TrainingRunStatus: String, Codable, Sendable {
 
     var label: String {
         switch self {
-        case .draft:        return "Draft"
-        case .preparing:    return "Preparing…"
-        case .loadingModel: return "Loading model…"
-        case .training:     return "Training"
-        case .paused:       return "Paused"
-        case .completed:    return "Completed"
-        case .failed:       return "Failed"
-        case .cancelled:    return "Cancelled"
-        case .published:    return "Published"
+        case .draft:        return L10n.tr("Draft")
+        case .preparing:    return L10n.tr("Preparing…")
+        case .loadingModel: return L10n.tr("Loading model…")
+        case .training:     return L10n.tr("Training")
+        case .paused:       return L10n.tr("Paused")
+        case .completed:    return L10n.tr("Completed")
+        case .failed:       return L10n.tr("Failed")
+        case .cancelled:    return L10n.tr("Cancelled")
+        case .published:    return L10n.tr("Published")
         }
     }
 }
@@ -290,6 +287,8 @@ struct TrainingCheckpoint: Codable, Identifiable, Sendable, Hashable {
 
 /// Live run telemetry, updated from the engine observer.
 struct TrainingRuntime: Codable, Sendable, Hashable {
+    var sessionID: UUID? = nil
+    var eventRevision: UInt64? = nil
     var currentStep: Int
     var totalSteps: Int
     var lossHistory: [Float]             // sampled per logged step
@@ -300,6 +299,8 @@ struct TrainingRuntime: Codable, Sendable, Hashable {
     /// Disk bytes freed by rolling checkpoint retention (see `TrainingParams.keepLastCheckpoints`).
     /// Optional so runtimes persisted before this field keep decoding.
     var reclaimedBytes: Int64? = nil
+    /// Optional for legacy records; retained after phase messages and session completion.
+    var notices: [String]? = nil
 
     init(totalSteps: Int) {
         self.currentStep = 0
@@ -310,10 +311,6 @@ struct TrainingRuntime: Codable, Sendable, Hashable {
         self.startedAt = nil
         self.finishedAt = nil
     }
-
-    var progress: Double {
-        totalSteps > 0 ? min(1, Double(currentStep) / Double(totalSteps)) : 0
-    }
 }
 
 // MARK: - TrainingRun (immutable snapshot + live state)
@@ -321,6 +318,8 @@ struct TrainingRuntime: Codable, Sendable, Hashable {
 /// An immutable training run forged from a Workshop. The inputs (trigger, image
 /// set, params) are frozen; `status` and `runtime` evolve as it trains.
 struct TrainingRun: Codable, Identifiable, Sendable, Hashable {
+    var provenance: TrainingProvenance? = nil
+    var storageRevision: UInt64? = nil
     let id: UUID
     let workshopId: UUID
     var name: String
@@ -336,6 +335,8 @@ struct TrainingRun: Codable, Identifiable, Sendable, Hashable {
     /// Single source of truth for publish state: a checkpoint is published iff its `step` equals
     /// this. `status == .published` is presentation-only and is kept in sync with this value.
     var publishedCheckpointStep: Int?
+    /// Explicit opt-in only: old/missing/incompatible optimizer state must never silently reset.
+    var weightsOnlyResume: Bool? = nil
     let createdAt: Date
 
     init(
@@ -366,13 +367,44 @@ struct TrainingRun: Codable, Identifiable, Sendable, Hashable {
     /// Engine output directory — passed to `TrainingSession(outputDirectory:)`.
     /// Holds checkpoints, validation images and the trained adapter.
     var outputDir: URL {
-        AppPaths.trainingRunsDir.appendingPathComponent(id.uuidString, isDirectory: true)
+        StoredPath.displayURL(for: id.uuidString, in: AppPaths.trainingRunsDir)
     }
 
     /// Frozen copy of the dataset (images + sibling .txt captions) used for this run.
     var datasetDir: URL {
-        outputDir.appendingPathComponent("dataset", isDirectory: true)
+        StoredPath.displayURL(for: "dataset", in: outputDir)
     }
 
     var tier: ModelTier { ModelTier(rawValue: params.tier) ?? .klein4B }
+}
+
+/// A caption draft owns an image ID, never a mutable array position. A disappeared image
+/// has no save target; selecting a neighbour cannot inherit the removed image's draft.
+struct TrainingCaptionDraft {
+    private(set) var imageID: UUID?
+    var text = ""
+    mutating func select(_ image: TrainingImageRef?) { imageID = image?.id; text = image?.caption ?? "" }
+    mutating func discard() { imageID = nil; text = "" }
+    func pendingSave(in images: [TrainingImageRef]) -> (id: UUID, text: String)? {
+        guard let image = images.first(where: { $0.id == imageID }), text != image.caption else { return nil }
+        return (image.id, text)
+    }
+}
+
+/// Disk receipt fallback covers interruption between engine image save and app event persistence,
+/// and existing runs whose validation callback was missing. Returned paths stay inside the run.
+enum TrainingValidationArtifacts {
+    static func names(for checkpoint: TrainingCheckpoint, in outputDir: URL) -> [String] {
+        guard let directory = try? StoredPath.child(checkpoint.dirName, in: outputDir) else { return [] }
+        let manifest = try? StoredPath.child("validation_images.json", in: directory)
+        let recorded = manifest.flatMap { try? Data(contentsOf: $0) }
+            .flatMap { try? JSONDecoder().decode([String].self, from: $0) }
+        let names = recorded ?? ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
+            .filter { $0.hasPrefix("prompt_") && $0.hasSuffix(".png") }
+        return names.sorted().compactMap { name in
+            guard StoredPath.isComponent(name), let file = try? StoredPath.child(name, in: directory),
+                  FileManager.default.fileExists(atPath: file.path) else { return nil }
+            return "\(checkpoint.dirName)/\(name)"
+        }
+    }
 }

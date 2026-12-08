@@ -6,9 +6,9 @@ import Metal
 import IOKit
 
 /// Samples live CPU / GPU / RAM / MLX / disk telemetry on a ~1.5s loop. Owned once at app
-/// level and kept running while the window is open, so both the bottom status bar and the
-/// Generation telemetry rail always show fresh, real data. Keeps short history rings so the
-/// System screen and the rail can draw sparklines.
+/// level and run while the window is visible in the active app, so the bottom status bar and
+/// the Generation telemetry rail show fresh, real data; paused otherwise. Keeps short history
+/// rings so the System screen and the rail can draw sparklines.
 ///
 /// The recurring sampling (mach/sysctl syscalls + an IOKit IOAccelerator registry walk) runs
 /// off the main actor in a detached task; only the @Observable writes hop back to MainActor.
@@ -26,10 +26,16 @@ final class TelemetryService {
     private let historyLen = 48
 
     /// Red status-bar chip text while swap / free disk crosses the danger line, nil when healthy.
-    /// The guarded incident: a marathon session's heap bloat pushed swap to 12.8 GB, the swap file
-    /// filled the disk to ~350 MB free, and jetsam killed the app mid-render — warn BEFORE that.
+    /// Guarded failure mode: a long session's heap bloat can push swap past 12 GB, the swap file
+    /// can fill the disk to a few hundred MB free, and jetsam kills the app mid-render — warn BEFORE that.
     /// Hysteresis (danger ≠ safe thresholds) so the chip doesn't flicker at the boundary.
-    private(set) var healthWarning: String?
+    private var warningActive = false
+    var healthWarning: String? {
+        guard warningActive else { return nil }
+        let swapGB = Double(snapshot.swapUsedBytes) / Double(SystemRAM.bytesPerGiB)
+        let diskGB = Double(snapshot.diskFreeBytes) / Double(SystemRAM.bytesPerGiB)
+        return L10n.tr("swap \(swapGB, specifier: "%.1f") GiB · disk \(diskGB, specifier: "%.1f") GiB free")
+    }
 
     private var loop: Task<Void, Never>?
     private var prevTicks: CPUTicks?
@@ -46,17 +52,14 @@ final class TelemetryService {
     func start() {
         guard !running else { return }
         running = true
-        // Warm-up sample runs synchronously so `snapshot` is populated before the first paint.
-        // CPU% needs a prior tick reading, so this first sample's CPU is 0 — we deliberately do
-        // NOT push it into the history rings (it would seed the sparkline with a bogus flat 0).
-        let (s, t) = TelemetryService.collect(prev: nil, fallbackCPU: 0, fallbackGPU: 0,
-                                              gpuName: gpuName, gpuCores: gpuCores)
-        prevTicks = t
-        snapshot = s
-
+        // The first sample runs at once, off the main thread, so the numbers are fresh as soon
+        // as sampling starts or resumes. CPU% needs a prior tick reading: the very first sample's
+        // CPU is 0, a resumed one averages the paused interval. Neither is pushed into the
+        // history rings (a bogus flat 0 or a long average would distort the sparkline).
         loop = Task { @MainActor [weak self] in
+            var first = true
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1.5))
+                if !first { try? await Task.sleep(for: .seconds(1.5)) }
                 guard !Task.isCancelled, let self else { return }
                 let prev = self.prevTicks
                 let fc = self.snapshot.cpuPercent
@@ -67,10 +70,13 @@ final class TelemetryService {
                     TelemetryService.collect(prev: prev, fallbackCPU: fc, fallbackGPU: fg,
                                              gpuName: name, gpuCores: cores)
                 }.value
+                // Paused while this sample ran: a later resume takes its own first sample.
+                guard !Task.isCancelled else { return }
                 self.prevTicks = ticks
                 self.snapshot = snap
-                self.pushHistory(snap)
+                if !first { self.pushHistory(snap) }
                 self.updateHealthWarning(snap)
+                first = false
             }
         }
     }
@@ -83,9 +89,9 @@ final class TelemetryService {
         let danger = swapGB > 10 || diskGB < 5
         let safe   = swapGB < 6 && diskGB > 10
         if danger {
-            healthWarning = "swap \(String(format: "%.1f", swapGB)) GB · disk \(String(format: "%.1f", diskGB)) GB free"
+            warningActive = true
         } else if safe {
-            healthWarning = nil
+            warningActive = false
         }
     }
 
@@ -93,6 +99,13 @@ final class TelemetryService {
         loop?.cancel()
         loop = nil
         running = false
+    }
+
+    /// Sample only while something can show the numbers. Hidden, minimized, fully covered or
+    /// in a background app, nothing is collected and no view re-renders; showing it again
+    /// takes a fresh sample immediately.
+    func setSampling(_ visible: Bool) {
+        if visible { start() } else { stop() }
     }
 
     private func pushHistory(_ s: TelemetrySnapshot) {
@@ -157,9 +170,8 @@ final class TelemetryService {
         return (max(0, min(100, (user + system + nice) / totalTicks * 100)), cur)
     }
 
-    /// Public snapshot of the app's REAL memory footprint in GB (phys_footprint — what Activity
-    /// Monitor shows; ps-rss undercounts MLX/Metal unified memory). Used for per-render peak-RAM
-    /// telemetry; same source as the status-bar readout so the numbers agree.
+    /// Current process phys_footprint in GiB. A maximum of samples is a sampled peak;
+    /// short-lived allocations between samples can be missed. This includes non-MLX memory.
     nonisolated static func footprintGB() -> Double { Double(appFootprint()) / Double(SystemRAM.bytesPerGiB) }
 
     private nonisolated static func appFootprint() -> Int64 {
@@ -190,9 +202,9 @@ final class TelemetryService {
 
     private nonisolated static func diskSpace() -> (free: Int64, total: Int64) {
         // Plain statfs-level key. The "ForImportantUsage" variant makes an XPC round-trip to
-        // the CacheDelete daemon — on our 1.5 s loop that produced 2.3M unified-log lines in
-        // 36 h (forensic-audit finding). For a status-bar readout the difference (purgeable
-        // space not counted) is irrelevant.
+        // the CacheDelete daemon — on a 1.5 s loop that produced 2.3M unified-log lines in
+        // 36 h. For a status-bar readout the difference (purgeable space not counted) is
+        // irrelevant.
         let url = URL(fileURLWithPath: NSHomeDirectory())
         guard let v = try? url.resourceValues(
             forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey]
@@ -213,7 +225,7 @@ final class TelemetryService {
         var level: Int32 = 0
         var size = MemoryLayout<Int32>.size
         let r = sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0)
-        return r == 0 ? Int(level) : 1
+        return r == 0 ? Int(level) : 0 // unavailable must not be presented as normal
     }
 
     // MARK: IOKit GPU
@@ -259,4 +271,13 @@ final class TelemetryService {
         }
         return 0
     }
+}
+
+/// Reads live telemetry only inside its own body, so each sample re-renders this leaf and
+/// not the screen that hosts it.
+struct TelemetryReader<Content: View>: View {
+    let telemetry: TelemetryService
+    @ViewBuilder let content: (TelemetrySnapshot) -> Content
+
+    var body: some View { content(telemetry.snapshot) }
 }

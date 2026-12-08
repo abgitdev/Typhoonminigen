@@ -30,17 +30,17 @@ enum UpdateService {
 
     /// True only if the key exists AND is true (absent key = opt-in not given).
     static var isEnabled: Bool {
-        let d = UserDefaults.standard
+        let d = AppRuntime.defaults
         return d.object(forKey: enabledKey) != nil && d.bool(forKey: enabledKey)
     }
 
     static func setEnabled(_ on: Bool) {
-        UserDefaults.standard.set(on, forKey: enabledKey)
+        AppRuntime.defaults.set(on, forKey: enabledKey)
     }
 
     /// Remember a dismissed version so its pill never re-appears for the same release.
     static func dismiss(version: String) {
-        UserDefaults.standard.set(version, forKey: dismissedKey)
+        AppRuntime.defaults.set(version, forKey: dismissedKey)
     }
 
     private struct Release: Decodable {
@@ -71,8 +71,9 @@ enum UpdateService {
     /// repo is private, 403/429 rate limit, network error) is silent — the check must
     /// never alarm — and falls back to the cached candidate.
     static func checkIfDue() async -> UpdateInfo? {
+        guard !AppRuntime.isIsolated else { return nil }
         guard isEnabled else { return nil }  // disabled = zero side effects below
-        let defaults = UserDefaults.standard
+        let defaults = AppRuntime.defaults
 
         let cachedCandidate: UpdateInfo? = {
             guard let tag = defaults.string(forKey: foundTagKey),
@@ -115,7 +116,7 @@ enum UpdateService {
             status = http?.statusCode ?? 0
             newETag = http?.value(forHTTPHeaderField: "ETag")
         } catch {
-            AppLog.info("Update check: network error — \(error.localizedDescription)")
+            AppLog.info("Update check: network error")
             return cachedCandidate
         }
 
@@ -134,23 +135,23 @@ enum UpdateService {
             guard isNewer(remote: remote, local: AppVersion.current) else {
                 defaults.removeObject(forKey: foundTagKey)
                 defaults.removeObject(forKey: foundURLKey)
-                AppLog.info("Update check: up to date (latest \(tag))")
+                AppLog.info("Update check: up to date")
                 return nil
             }
             defaults.set(tag, forKey: foundTagKey)
             defaults.set(release.htmlURL, forKey: foundURLKey)
             let dismissed = defaults.string(forKey: dismissedKey)
             if remote == dismissed || tag == dismissed {
-                AppLog.info("Update check: \(tag) available but dismissed earlier")
+                AppLog.info("Update available; previously dismissed")
                 return nil
             }
-            AppLog.info("Update check: \(tag) is available")
+            AppLog.info("Update available")
             return UpdateInfo(version: remote, url: url)
         case 304:
             AppLog.info("Update check: up to date (304)")
             return cachedCandidate
         default:
-            AppLog.info("Update check: HTTP \(status) — skipped")
+            AppLog.info("Update check: HTTP failure")
             return cachedCandidate
         }
     }

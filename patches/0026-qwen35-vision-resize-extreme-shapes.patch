@@ -1,0 +1,118 @@
+diff --git a/Sources/FluxTextEncoders/Vision/Qwen35ImageProcessor.swift b/Sources/FluxTextEncoders/Vision/Qwen35ImageProcessor.swift
+index ae502e5..327b282 100644
+--- a/Sources/FluxTextEncoders/Vision/Qwen35ImageProcessor.swift
++++ b/Sources/FluxTextEncoders/Vision/Qwen35ImageProcessor.swift
+@@ -42,37 +42,7 @@ public class Qwen35ImageProcessor {
+     /// and limits total pixel count (not just max side)
+     /// - Returns: MLXArray [1, H, W, 3] normalized to [-1, 1]
+     public func preprocess(_ image: CGImage) -> MLXArray {
+-        let factor = patchSize * spatialMergeSize  // 32
+-        var targetH = image.height
+-        var targetW = image.width
+-
+-        // Step 1: Scale down if total pixels exceed budget (preserving aspect ratio)
+-        let totalPixels = targetH * targetW
+-        if totalPixels > maxTotalPixels {
+-            let scale = sqrt(Float(maxTotalPixels) / Float(totalPixels))
+-            targetH = Int(Float(targetH) * scale)
+-            targetW = Int(Float(targetW) * scale)
+-        }
+-
+-        // Step 2: Ensure max side doesn't exceed maxPixels
+-        let maxSide = max(targetH, targetW)
+-        if maxSide > maxPixels {
+-            let scale = Float(maxPixels) / Float(maxSide)
+-            targetH = Int(Float(targetH) * scale)
+-            targetW = Int(Float(targetW) * scale)
+-        }
+-
+-        // Step 3: Ensure min side meets minimum
+-        let minSide = min(targetH, targetW)
+-        if minSide < minPixels {
+-            let scale = Float(minPixels) / Float(minSide)
+-            targetH = Int(Float(targetH) * scale)
+-            targetW = Int(Float(targetW) * scale)
+-        }
+-
+-        // Step 4: Round to nearest multiple of factor
+-        targetH = max(factor, ((targetH + factor / 2) / factor) * factor)
+-        targetW = max(factor, ((targetW + factor / 2) / factor) * factor)
++        let (targetH, targetW) = targetSize(height: image.height, width: image.width)
+ 
+         // Draw into bitmap context at target size
+         let colorSpace = CGColorSpaceCreateDeviceRGB()
+@@ -115,27 +85,62 @@ public class Qwen35ImageProcessor {
+ 
+     /// Get the preprocessed dimensions for an image
+     public func preprocessedSize(for image: CGImage) -> (height: Int, width: Int) {
+-        let factor = patchSize * spatialMergeSize
+-        var h = image.height
+-        var w = image.width
++        targetSize(height: image.height, width: image.width)
++    }
++
++    /// Hugging Face `smart_resize` rejects aspect ratios above this; longer strips are
++    /// squeezed to it here so Describe and captioning never trap or explode in size.
++    static let maxAspectRatio = 200
++
++    /// Target size for `preprocess`. Ordinary images (aspect ratio below ~15) take exactly
++    /// the original four steps; the guards only change degenerate or extreme inputs.
++    func targetSize(height: Int, width: Int) -> (height: Int, width: Int) {
++        let factor = patchSize * spatialMergeSize  // 32
++        var targetH = max(1, height)
++        var targetW = max(1, width)
+ 
+-        let maxSide = max(h, w)
++        // Step 0: Clamp extreme aspect ratios (a 1448×1 strip would otherwise reach 0 px)
++        targetH = min(targetH, targetW * Self.maxAspectRatio)
++        targetW = min(targetW, targetH * Self.maxAspectRatio)
++
++        // Step 1: Scale down if total pixels exceed budget (preserving aspect ratio)
++        let totalPixels = targetH * targetW
++        if totalPixels > maxTotalPixels {
++            let scale = sqrt(Float(maxTotalPixels) / Float(totalPixels))
++            targetH = max(1, Int(Float(targetH) * scale))
++            targetW = max(1, Int(Float(targetW) * scale))
++        }
++
++        // Step 2: Ensure max side doesn't exceed maxPixels
++        let maxSide = max(targetH, targetW)
+         if maxSide > maxPixels {
+             let scale = Float(maxPixels) / Float(maxSide)
+-            h = Int(Float(h) * scale)
+-            w = Int(Float(w) * scale)
++            targetH = max(1, Int(Float(targetH) * scale))
++            targetW = max(1, Int(Float(targetW) * scale))
+         }
+ 
+-        let minSide = min(h, w)
++        // Step 3: Ensure min side meets minimum
++        let minSide = min(targetH, targetW)
+         if minSide < minPixels {
+             let scale = Float(minPixels) / Float(minSide)
+-            h = Int(Float(h) * scale)
+-            w = Int(Float(w) * scale)
++            targetH = Int(Float(targetH) * scale)
++            targetW = Int(Float(targetW) * scale)
++        }
++
++        // Step 3b: The upscale must not undo the pixel budget. Only reachable for aspect
++        // ratios above ~15 (minPixels² × ratio > maxTotalPixels); round down afterwards
++        // so the rounded size stays within the budget too.
++        if targetH * targetW > maxTotalPixels {
++            let scale = sqrt(Float(maxTotalPixels) / Float(targetH * targetW))
++            targetH = max(factor, (Int(Float(targetH) * scale) / factor) * factor)
++            targetW = max(factor, (Int(Float(targetW) * scale) / factor) * factor)
++            return (targetH, targetW)
+         }
+ 
+-        h = max(factor, ((h + factor / 2) / factor) * factor)
+-        w = max(factor, ((w + factor / 2) / factor) * factor)
++        // Step 4: Round to nearest multiple of factor
++        targetH = max(factor, ((targetH + factor / 2) / factor) * factor)
++        targetW = max(factor, ((targetW + factor / 2) / factor) * factor)
+ 
+-        return (h, w)
++        return (targetH, targetW)
+     }
+ }

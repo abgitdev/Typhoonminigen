@@ -1,35 +1,26 @@
-import Foundation
 import Flux2Core
 import FluxTextEncoders
 
-// ============================================================
-//  Render-quality presets — the Fluxforge "Quality" dropdown.
-//
-//  Quality = an (encoder-quant × transformer-quant) combination. Klein 4B exposes FOUR
-//  rungs (Low/Medium/Better/Best); Klein 9B exposes TWO (Standard/Best) because its
-//  transformer ships only as one bf16 repo.
-//
-//  ⚠ Honesty note: the TRANSFORMER quant (qint8 ↔ bf16) is the load-bearing axis — the
-//  engine honours it deterministically (loads the pre-quantized 4B-8bit repo, or quantizes
-//  the bf16 weights on the fly). The ENCODER quant (Qwen3 8-bit ↔ 4-bit) is the softer
-//  rung: the engine prefers whichever Qwen3 variant is already on disk, so it only takes
-//  effect when that level's encoder is the one present. The two transformer-distinct rungs
-//  per tier are therefore always real; the encoder split adds the extra 4B granularity.
-// ============================================================
+// Render-quality presets: each is an (encoder-quant × transformer-quant) combination.
+// Klein 4B exposes four rungs (Low/Medium/Better/Best); Klein 9B exposes two
+// (Standard/Best) because its transformer ships only as one bf16 repo.
+// Both precisions resolve to explicit artifact identities and exact paths.
 
 enum QualityPreset: String, CaseIterable, Identifiable, Sendable, Codable {
     case low, medium, better, best     // Klein 4B ladder
     case standard                      // Klein 9B lower rung
+    case compact                       // 9B for edits and region composition: on-load 8-bit image model, 4-bit encoder
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
-        case .low:      return "Low"
-        case .medium:   return "Medium"
-        case .better:   return "Better"
-        case .best:     return "Best"
-        case .standard: return "Standard"
+        case .low:      return L10n.tr("Low")
+        case .medium:   return L10n.tr("Medium")
+        case .better:   return L10n.tr("Better")
+        case .best:     return L10n.tr("Best")
+        case .standard: return L10n.tr("Standard")
+        case .compact:  return L10n.tr("Compact")
         }
     }
 }
@@ -41,7 +32,7 @@ struct QualitySpec: Sendable {
 }
 
 extension ModelTier {
-    /// Quality rungs this tier offers (Fluxforge parity: 4B = 4, 9B = 2).
+    /// Quality rungs this tier offers (4B: four, 9B: two).
     var qualityPresets: [QualityPreset] {
         switch self {
         case .klein4B: return [.low, .medium, .better, .best]
@@ -65,8 +56,9 @@ extension ModelTier {
         case (.klein4B, .medium):   return QualitySpec(transformer: .qint8, encoder: .mlx8bit)
         case (.klein4B, .better):   return QualitySpec(transformer: .bf16,  encoder: .mlx4bit)
         case (.klein4B, .best):     return QualitySpec(transformer: .bf16,  encoder: .mlx8bit)
-        // 9B (Fluxforge parity): both rungs run the Full bf16 transformer (9B ships only bf16);
+        // 9B: both rungs run the Full bf16 transformer (9B ships only bf16);
         // the rung is the encoder bit-depth (Standard 4-bit → Best 8-bit), so the LLM changes.
+        case (.klein9B, .compact):  return QualitySpec(transformer: .qint8, encoder: .mlx4bit)
         case (.klein9B, .standard): return QualitySpec(transformer: .bf16, encoder: .mlx4bit)
         case (.klein9B, .best):     return QualitySpec(transformer: .bf16, encoder: .mlx8bit)
         default:                    return QualitySpec(transformer: .qint8, encoder: .mlx8bit)
@@ -94,12 +86,12 @@ extension ModelTier {
         }
     }
 
-    /// Human sub-line like "Qwen3 4B · LLM: 8-bit · Diffuser: 8-bit (qint8)" (mirrors Fluxforge).
+    /// Human sub-line like "Qwen3 4B · LLM: 8-bit · Diffuser: 8-bit (qint8)".
     func qualitySummary(for q: QualityPreset) -> String {
         let s = qualitySpec(for: q)
-        let name = self == .klein4B ? "Qwen3 4B" : "Qwen3 8B"
+        let name = self == .klein4B ? L10n.tr("Qwen3 4B") : L10n.tr("Qwen3 8B")
         let llm = s.encoder == .mlx4bit ? "4-bit" : "8-bit"
-        let diff = s.transformer == .bf16 ? "Full (bf16)" : "8-bit (qint8)"
-        return "\(name) · LLM: \(llm) · Diffuser: \(diff)"
+        let diff = s.transformer == .bf16 ? L10n.tr("Full (bf16)") : L10n.tr("8-bit (qint8)")
+        return L10n.tr("\(name) · LLM: \(llm) · Diffuser: \(diff)")
     }
 }

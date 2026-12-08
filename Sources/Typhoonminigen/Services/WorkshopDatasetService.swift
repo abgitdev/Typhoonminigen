@@ -13,17 +13,10 @@ enum WorkshopDatasetService {
 
     /// Extensions accepted on import. macOS' ImageIO decodes all of these, and the engine's
     /// own training loader reads the same set — so HEIC phone shots import directly
-    /// (they're transcoded to RGB at encode time), not just the PNG/JPEG/WEBP the reference app allows.
+    /// (they're transcoded to RGB at encode time).
     static let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "webp", "heic", "heif", "tif", "tiff"]
 
     // MARK: - Import
-
-    /// One image staged for import: the source file plus the caption read from a sibling `.txt`.
-    struct Staged: Sendable {
-        let sourceURL: URL
-        let caption: String
-        let captionSource: CaptionSource
-    }
 
     /// Copy `urls` (files and/or folders) into `workshop.imagesDir`, returning the new
     /// `TrainingImageRef`s to append. Folders are expanded to their immediate image children.
@@ -59,10 +52,10 @@ enum WorkshopDatasetService {
         // caption as a `<stem>.txt` sidecar, so `photo.jpg` + `photo.png` coexisting would freeze
         // ONE `photo.txt` — the second write clobbers the first and both images silently train on
         // the same caption. No two dataset files may ever share a stem.
-        // The on-disk union matters too: `uniqueName` used to consult only persisted refs, so a
-        // FAILED batch (refs rolled back, its detached file cleanup still pending) and its
-        // immediate retry minted IDENTICAL names — either the copy threw on the still-present
-        // file, or worse, the late cleanup deleted the retry's fresh copies. Probing the
+        // The on-disk union matters too: with persisted refs alone, a FAILED batch (refs rolled
+        // back, its detached file cleanup still pending) and its immediate retry would mint
+        // IDENTICAL names — either the copy throws on the still-present file, or worse, the late
+        // cleanup deletes the retry's fresh copies. Probing the
         // filesystem covers both interleavings: files still present → the retry mints new names;
         // files already cleaned → the old names are genuinely free (that cleanup never re-fires).
         var takenStems = Set(workshop.images.map { ($0.fileName as NSString).deletingPathExtension.lowercased() })
@@ -74,11 +67,11 @@ enum WorkshopDatasetService {
         for src in sources where imageExtensions.contains(src.pathExtension.lowercased()) {
             guard isDecodableImage(src) else { continue }
             let destName = uniqueName(for: src.lastPathComponent, takenStems: takenStems)
-            let dest = workshop.imagesDir.appendingPathComponent(destName)
+            let dest = try StoredPath.child(destName, in: workshop.imagesDir)
             do {
-                try fm.copyItem(at: src, to: dest)
+                try materializeImage(from: src, to: dest)
             } catch {
-                AppLog.error("Workshop import: couldn't copy \(src.lastPathComponent): \(error.localizedDescription)")
+                AppLog.error("Workshop import: 1 image could not be copied")
                 continue
             }
             takenStems.insert((destName as NSString).deletingPathExtension.lowercased())
@@ -95,6 +88,21 @@ enum WorkshopDatasetService {
             }
         }
         return refs
+    }
+
+    /// Resolve legacy links and copy regular bytes into a newly-owned file. copyItem on
+    /// the unresolved URL would copy the symlink itself and leave the dataset mutable.
+    static func materializeImage(from source: URL, to destination: URL) throws {
+        let resolved = source.resolvingSymlinksInPath()
+        let attributes = try FileManager.default.attributesOfItem(atPath: resolved.path)
+        guard attributes[.type] as? FileAttributeType == .typeRegular else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+        try FileManager.default.copyItem(at: resolved, to: destination)
+        guard (try destination.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])).isRegularFile == true,
+              (try destination.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink != true else {
+            throw CocoaError(.fileWriteUnknown)
+        }
     }
 
     /// `IMG.jpg` → `IMG.jpg`, or `IMG-1.jpg`, `IMG-2.jpg`… if the STEM is taken. Uniqueness is on
@@ -125,7 +133,8 @@ enum WorkshopDatasetService {
 
     /// Remove one image file from a workshop's folder (best-effort; the ref is dropped by the caller).
     static func removeImageFile(named fileName: String, in workshop: Workshop) {
-        try? FileManager.default.removeItem(at: workshop.imagesDir.appendingPathComponent(fileName))
+        guard let file = try? StoredPath.child(fileName, in: workshop.imagesDir) else { return }
+        try? FileManager.default.removeItem(at: file)
     }
 
     // MARK: - Thumbnails (grid)

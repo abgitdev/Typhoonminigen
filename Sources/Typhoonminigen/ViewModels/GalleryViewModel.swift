@@ -10,7 +10,7 @@ final class GalleryViewModel {
     // so ONE facet rebuild per assignment keeps the filter-bar facets exact — see rebuildFacets().
     var generations: [Generation] = [] { didSet { rebuildFacets() } }
     var selected: Generation? = nil
-    // Multi-select (#9): Shift-click range + batch delete / export.
+    // Multi-select: Shift-click range + batch delete / export.
     var selectionMode = false
     var selectedIDs: Set<Generation.ID> = []
     private var lastTappedID: Generation.ID? = nil
@@ -18,7 +18,16 @@ final class GalleryViewModel {
     /// `.disabled(UpscaleService.isBusy)` reads a non-OBSERVABLE static — a batch upscale that
     /// starts after the last body pass leaves them enabled, so the real gate lives in the
     /// delete methods below and this explains the refusal instead of a silently dead click.
-    var errorMessage: String? = nil
+    private var rawErrorMessage: String?
+    private var localizedErrorMessage: L10n.Message?
+    var errorMessage: String? {
+        get { localizedErrorMessage.map(L10n.tr) ?? rawErrorMessage }
+        set { rawErrorMessage = newValue; localizedErrorMessage = nil }
+    }
+    private func setLocalizedError(_ message: L10n.Message) {
+        rawErrorMessage = nil; localizedErrorMessage = message
+    }
+    private(set) var privacyRevision = 0
 
     /// Action-time delete gate: a delete racing a running upscale would resurrect the "deleted"
     /// image when its finished _x2/_x4 output lands AFTER the sweep (an un-indexed orphan on
@@ -26,12 +35,19 @@ final class GalleryViewModel {
     /// Returns true when it's safe to proceed; false sets the user-facing refusal.
     private func guardNotUpscaling() -> Bool {
         if UpscaleService.isBusy {
-            errorMessage = "An upscale is writing into the gallery — try again in a moment."
+            setLocalizedError("An upscale is writing into the gallery — try again in a moment.")
+            return false
+        }
+        if isUsingGenerations?() == true {
+            setLocalizedError("Generation data is in use — wait for the current render or image analysis to finish.")
             return false
         }
         errorMessage = nil
         return true
     }
+
+    @ObservationIgnored var isUsingGenerations: (() -> Bool)?
+    @ObservationIgnored var onGenerationsDeleted: (([Generation], GenerationStore.DeletionReceipt) -> Void)?
 
     private let store: GenerationStore
     private var reloadTask: Task<Void, Never>?
@@ -41,7 +57,7 @@ final class GalleryViewModel {
     // MARK: Search & filters
 
     // Changing any filter while multi-selecting prunes the selection to what's SHOWN —
-    // otherwise Delete/Export acted on hidden selected items the count and grid no longer show.
+    // otherwise Delete/Export would act on hidden selected items the count and grid no longer show.
     var searchText = ""              { didSet { pruneSelectionToVisible() } }
     var filterTier: String? = nil    { didSet { pruneSelectionToVisible() } }   // ModelTier.rawValue
     var filterLoRA: String? = nil    { didSet { pruneSelectionToVisible() } }   // adapter file name (LoRAUse.name)
@@ -85,7 +101,7 @@ final class GalleryViewModel {
                 let hit = gen.prompt.localizedCaseInsensitiveContains(s)
                     || (gen.enhancedPrompt?.localizedCaseInsensitiveContains(s) ?? false)
                     || Self.loraNames(of: gen).contains { $0.localizedCaseInsensitiveContains(s) }
-                    || (seedQuery != nil && gen.seed == seedQuery)
+                    || (seedQuery != nil && gen.replay?.localEdit?.isDeterministicRecolor != true && gen.seed == seedQuery)
                 if !hit { return false }
             }
             return true
@@ -93,8 +109,8 @@ final class GalleryViewModel {
     }
 
     /// Filter-chip facets, derived from what actually exists in the gallery. STORED and rebuilt
-    /// once per `generations` assignment — as computed properties each was a full scan/flatMap
-    /// over every record, and the filter bar read all three on EVERY body pass.
+    /// once per `generations` assignment — as computed properties each would be a full scan/flatMap
+    /// over every record, and the filter bar reads all three on EVERY body pass.
     private(set) var tiersPresent: [String] = []
     private(set) var lorasPresent: [String] = []
     private(set) var qualitiesPresent: [String] = []
@@ -131,9 +147,17 @@ final class GalleryViewModel {
         reloadTask?.cancel()
         reloadTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let list = await self.store.all()
+            let snapshot = await self.store.allWithReceipt()
+            // Recovery can finish even after this reload was cancelled. Deliver its
+            // transient keys before discarding a stale snapshot; never retain a tombstone.
+            if !snapshot.receipt.isEmpty {
+                self.forgetGenerations([], receipt: snapshot.receipt, cancelPendingReload: false)
+                self.onGenerationsDeleted?([], snapshot.receipt)
+            }
             guard !Task.isCancelled else { return }
-            self.generations = list
+            self.generations = snapshot.generations
+            if let message = await self.store.lastErrorMessage { self.setLocalizedError(message) }
+            else { self.errorMessage = nil }
             self.pruneSelection()
         }
     }
@@ -147,45 +171,95 @@ final class GalleryViewModel {
     }
 
     func delete(_ gen: Generation) {
-        guard guardNotUpscaling() else { return }   // enforced HERE — the view's .disabled goes stale mid-batch
-        // Cancel any in-flight reload so its pre-delete snapshot can't land afterward and resurrect
-        // the card; run the delete + refresh AS the single live reloadTask (one writer of generations).
-        reloadTask?.cancel()
-        reloadTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.store.delete(gen.id)
-            try? FileManager.default.removeItem(at: Self.thumbnailURL(for: gen))
-            // A past drag-out leaves a lazy file promise on the drag pasteboard; once the
-            // file is gone the system tries to materialize it at quit, fails, and writes the
-            // deleted file's full path into the unified log. Drop the stale promise instead.
-            NSPasteboard(name: .drag).clearContents()
-            if self.selected?.id == gen.id { self.selected = nil }
-            guard !Task.isCancelled else { return }
-            self.generations = await self.store.all()
-            self.pruneSelection()   // a context-menu delete in selection mode must not leave a ghost id
-        }
+        performDeletion([gen], all: false)
     }
 
     func deleteAll() {
-        guard guardNotUpscaling() else { return }   // enforced HERE — the view's .disabled goes stale mid-batch
+        performDeletion(generations, all: true)
+    }
+
+    private func performDeletion(_ victims: [Generation], all: Bool) {
+        guard guardNotUpscaling() else { return }
+        guard !GenerationPrivacy.isDeleting else { return }
+        let operation: AppOperationGate.Lease
+        do { operation = try AppOperationGate.shared.beginOperation() }
+        catch { setLocalizedError(L10n.errorMessage(error)); return }
+        GenerationPrivacy.isDeleting = true
         reloadTask?.cancel()
         reloadTask = Task { @MainActor [weak self] in
+            defer { GenerationPrivacy.isDeleting = false; operation.finish() }
             guard let self else { return }
-            _ = await self.store.deleteAll()
-            // Drop the whole thumbnail cache along with the images.
-            let fm = FileManager.default
-            if let files = try? fm.contentsOfDirectory(at: AppPaths.thumbnails, includingPropertiesForKeys: nil) {
-                for f in files { try? fm.removeItem(at: f) }
+            var failure: Error?
+            var receipt = GenerationStore.DeletionReceipt()
+            do {
+                // Quit may close admission while this task waits for the store: the deletion the
+                // user confirmed continues under its admitted lease (AppOperationGate.current).
+                receipt = try await AppOperationGate.current.withValue(operation) {
+                    all ? try await self.store.deleteAllWithReceipt() : try await self.store.deleteManyWithReceipt(victims.map(\.id))
+                }
+            } catch {
+                receipt = (error as? GenerationStore.DeletionFailure)?.receipt ?? receipt
+                failure = error
             }
-            NSPasteboard(name: .drag).clearContents()  // same stale drag-promise cleanup as delete(_:)
-            self.selected = nil
-            guard !Task.isCancelled else { return }
-            self.generations = await self.store.all()
-            self.pruneSelection()
+            // The index may have committed even when ancillary cleanup failed. Forget those
+            // records in memory as well, while keeping the incomplete-cleanup error visible.
+            let live = await self.store.generations
+            let liveIDs = Set(live.map(\.id))
+            let removed = victims.filter { !liveIDs.contains($0.id) }
+            self.generations = live
+            self.forgetGenerations(removed, receipt: receipt)
+            self.onGenerationsDeleted?(removed, receipt)
+            if all && failure == nil { self.clearFilters() }
+            if let failure { self.setLocalizedError(L10n.errorMessage(failure)) } else { self.errorMessage = nil }
         }
     }
 
-    // MARK: Multi-select (#9)
+    /// Also used by the Generate canvas delete path; it must not leave a stale detail sheet.
+    func forgetGenerations(_ removed: [Generation], receipt: GenerationStore.DeletionReceipt = .init(),
+                           cancelPendingReload: Bool = true) {
+        if cancelPendingReload { reloadTask?.cancel() }
+        privacyRevision &+= 1
+        let ids = Set(removed.map(\.id)).union(receipt.ids)
+        let tokens = GenerationPrivacy.tokens(for: removed) + receipt.tokens
+        GenerationPrivacy.clearPasteboards(containing: tokens)
+        generations.removeAll { ids.contains($0.id) }
+        let imageNames = Set(removed.map(\.imageFileName)).union(receipt.imageFileNames)
+        UpscaleService.activity.forgetResults(named: imageNames)
+        let names = GenerationPrivacy.referenceNames(for: imageNames)
+        CustomRecipeStore.shared.forgetGenerations(ids: ids, names: names)
+        for index in generations.indices {
+            generations[index].replay?.forgetParentGenerations(ids)
+            if let path = generations[index].referenceImagePath, names.contains((path as NSString).lastPathComponent) {
+                generations[index].referenceImagePath = nil
+            }
+            if let paths = generations[index].referenceImagePaths {
+                let remaining = paths.filter { !names.contains(($0 as NSString).lastPathComponent) }
+                generations[index].referenceImagePaths = remaining.isEmpty ? nil : remaining
+            }
+        }
+        if let selected {
+            self.selected = generations.first { $0.id == selected.id }
+        }
+        if !searchText.isEmpty,
+           GenerationPrivacy.contains(searchText, tokens: tokens)
+            || tokens.contains(where: { $0.localizedCaseInsensitiveContains(searchText) }) { searchText = "" }
+        pruneSelection()
+        if selectedIDs.isEmpty { selectionMode = false }
+    }
+
+    func forgetAllGenerationData() {
+        reloadTask?.cancel()
+        UpscaleService.activity.forgetAllResults()
+        privacyRevision &+= 1
+        GenerationPrivacy.clearPasteboards(matching: generations)
+        generations = []
+        selected = nil
+        exitSelectionMode()
+        clearFilters()
+        errorMessage = nil
+    }
+
+    // MARK: Multi-select
 
     func enterSelectionMode() { selectionMode = true; selectedIDs = []; lastTappedID = nil }
     func exitSelectionMode() { selectionMode = false; selectedIDs = []; lastTappedID = nil }
@@ -206,7 +280,7 @@ final class GalleryViewModel {
     /// (range runs over the VISIBLE order, matching what the user sees under active filters).
     func toggleSelection(_ gen: Generation, shift: Bool) {
         // `visible` is a full filter scan of the store — evaluate it ONLY for a Shift range-walk;
-        // a plain toggle used to pay that scan on every single click (`case let` short-circuits).
+        // a plain toggle never pays that scan (`case let` short-circuits).
         if shift, let anchor = lastTappedID,
            case let shown = visible,
            let a = shown.firstIndex(where: { $0.id == anchor }),
@@ -221,23 +295,9 @@ final class GalleryViewModel {
     }
 
     func deleteSelected() {
-        guard guardNotUpscaling() else { return }   // enforced HERE — the view's .disabled goes stale mid-batch
-        let ids = Array(selectedIDs)
-        guard !ids.isEmpty else { return }
-        let thumbs = generations.filter { selectedIDs.contains($0.id) }
-        reloadTask?.cancel()
-        reloadTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            _ = await self.store.deleteMany(ids)
-            for gen in thumbs { try? FileManager.default.removeItem(at: Self.thumbnailURL(for: gen)) }
-            NSPasteboard(name: .drag).clearContents()
-            self.selectedIDs = []
-            self.lastTappedID = nil
-            self.selectionMode = false
-            self.selected = nil
-            guard !Task.isCancelled else { return }
-            self.generations = await self.store.all()
-        }
+        let victims = generations.filter { selectedIDs.contains($0.id) }
+        guard !victims.isEmpty else { return }
+        performDeletion(victims, all: false)
     }
 
     /// Copy the selected images into a folder the user picks (collision-safe naming).
@@ -245,31 +305,37 @@ final class GalleryViewModel {
         let victims = generations.filter { selectedIDs.contains($0.id) }
         guard !victims.isEmpty else { return }
         let panel = NSOpenPanel()
-        panel.title = "Export \(victims.count) image\(victims.count == 1 ? "" : "s")"
+        panel.title = (victims.count == 1
+            ? L10n.tr("Export \(victims.count) image")
+            : L10n.tr("Export \(victims.count) images"))
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
-        panel.prompt = "Export Here"
+        panel.prompt = L10n.tr("Export Here")
         guard panel.runModal() == .OK, let dir = panel.url else { return }
-        // The file loop runs OFF the MainActor (ModelsViewModel.directorySize pattern) — copying
-        // dozens of full-size PNGs plus per-file exists-probing blocked the whole UI on big
-        // multi-selects. Only the summary/alerts come back to the MainActor.
+        // The file loop runs OFF the MainActor — copying dozens of full-size PNGs plus per-file
+        // exists-probing would block the whole UI on big multi-selects. Only the summary/alerts
+        // come back to the MainActor.
         Task { @MainActor [weak self] in
             let copied = await Self.copyForExport(victims, into: dir)
-            AppLog.info("Exported \(copied) of \(victims.count) image(s)")
-            // Surface the outcome instead of a silent (partial) failure: opening an empty Finder window
-            // on a total failure read as success, and a partial copy previously gave no hint at all.
+            AppLog.info("Gallery export completed")
+            // Surface the outcome instead of a silent (partial) failure: an empty Finder window
+            // on a total failure would read as success, and a partial copy would give no hint.
             if copied == 0 {
                 let a = NSAlert()
-                a.messageText = "Export failed"
-                a.informativeText = "Couldn't export any of the \(victims.count) image\(victims.count == 1 ? "" : "s") — the source files may be missing or the destination isn't writable. See the log for details."
+                a.messageText = L10n.tr("Export failed")
+                a.informativeText = (victims.count == 1
+                    ? L10n.tr("Couldn't export any of the \(victims.count) image — the source files may be missing or the destination isn't writable. See the log for details.")
+                    : L10n.tr("Couldn't export any of the \(victims.count) images — the source files may be missing or the destination isn't writable. See the log for details."))
                 a.alertStyle = .warning
                 a.runModal()
             } else {
                 if copied < victims.count {
                     let a = NSAlert()
-                    a.messageText = "Exported \(copied) of \(victims.count)"
-                    a.informativeText = "\(victims.count - copied) image\(victims.count - copied == 1 ? "" : "s") couldn't be copied (see the log)."
+                    a.messageText = L10n.tr("Exported \(copied) of \(victims.count)")
+                    a.informativeText = (victims.count - copied == 1
+                        ? L10n.tr("\(victims.count - copied) image couldn't be copied (see the log).")
+                        : L10n.tr("\(victims.count - copied) images couldn't be copied (see the log)."))
                     a.alertStyle = .informational
                     a.runModal()
                 }
@@ -280,7 +346,7 @@ final class GalleryViewModel {
     }
 
     /// Detached copy loop for exportSelected: collision-safe naming + copy, returns how many
-    /// landed. Per-file failures log exactly as before; the caller reports the summary on main.
+    /// landed. Per-file failures are logged; the caller reports the summary on main.
     private static func copyForExport(_ victims: [Generation], into dir: URL) async -> Int {
         await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
@@ -288,13 +354,16 @@ final class GalleryViewModel {
             for gen in victims {
                 let stem = (gen.imageFileName as NSString).deletingPathExtension
                 let ext = (gen.imageFileName as NSString).pathExtension
-                var dest = dir.appendingPathComponent(gen.imageFileName)
-                var i = 1
-                while fm.fileExists(atPath: dest.path) {
-                    dest = dir.appendingPathComponent("\(stem)_\(i).\(ext)"); i += 1
+                do {
+                    let source = try StoredPath.child(gen.imageFileName, in: AppPaths.images)
+                    var dest = try StoredPath.child(gen.imageFileName, in: dir)
+                    var i = 1
+                    while fm.fileExists(atPath: dest.path) {
+                        dest = try StoredPath.child("\(stem)_\(i).\(ext)", in: dir); i += 1
+                    }
+                    try fm.copyItem(at: source, to: dest); copied += 1
                 }
-                do { try fm.copyItem(at: gen.imageURL, to: dest); copied += 1 }
-                catch { AppLog.error("Export failed for \(gen.imageFileName): \(error.localizedDescription)") }
+                catch { AppLog.error("Image export failed (1 item)") }
             }
             return copied
         }.value
@@ -323,7 +392,7 @@ final class GalleryViewModel {
     /// "3 of 12" for the detail sheet (position within the filtered view).
     func positionText(of gen: Generation) -> String? {
         guard let idx = visible.firstIndex(where: { $0.id == gen.id }) else { return nil }
-        return "\(idx + 1) of \(visible.count)"
+        return L10n.tr("\(idx + 1) of \(visible.count)")
     }
     private var selectedIndex: Int? {
         guard let cur = selected else { return nil }
@@ -336,7 +405,7 @@ final class GalleryViewModel {
 
     /// Open the output (Images) folder itself in Finder (gallery "Open folder") — shows the
     /// generated PNGs directly, instead of selecting Images inside the parent app-data folder
-    /// (which exposed Models/LoRAs and confused users).
+    /// (which would expose Models/LoRAs).
     func revealFolder() {
         NSWorkspace.shared.open(AppPaths.images)
     }
@@ -345,7 +414,9 @@ final class GalleryViewModel {
     /// decode runs off the MainActor (arrow-key navigation re-decodes per step; a sync
     /// main-thread read would hitch the whole UI).
     nonisolated func image(for gen: Generation) async -> NSImage? {
-        NSImage(contentsOf: gen.imageURL)
+        let image = NSImage(contentsOf: gen.imageURL)
+        guard !Task.isCancelled, FileManager.default.fileExists(atPath: gen.imageURL.path) else { return nil }
+        return image
     }
 
     /// Fast DOWNSAMPLED thumbnail for the grid — decodes to ~`maxPixel` px (tiny memory),
@@ -358,8 +429,14 @@ final class GalleryViewModel {
     /// reload the small cached file instead of re-decoding the full PNG. "Clear cache" on the
     /// System tab reclaims these; a corrupt/partial cache file just falls through to re-decode.
     nonisolated func thumbnail(for gen: Generation, maxPixel: Int = 340) async -> NSImage? {
+        let epoch = GenerationThumbnailCache.epoch()
+        guard !Task.isCancelled, FileManager.default.fileExists(atPath: gen.imageURL.path) else { return nil }
         let cacheURL = Self.thumbnailURL(for: gen)
-        if let cached = NSImage(contentsOf: cacheURL) { return cached }
+        if let cached = NSImage(contentsOf: cacheURL) {
+            guard !Task.isCancelled, FileManager.default.fileExists(atPath: gen.imageURL.path),
+                  epoch == GenerationThumbnailCache.epoch() else { return nil }
+            return cached
+        }
         guard let src = CGImageSourceCreateWithURL(gen.imageURL as CFURL, nil) else { return nil }
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -367,11 +444,22 @@ final class GalleryViewModel {
             kCGImageSourceThumbnailMaxPixelSize: maxPixel
         ]
         guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
-        _ = try? ImageSaver.savePNG(cg, into: AppPaths.thumbnails, name: gen.imageFileName)
+        do {
+            guard !Task.isCancelled, try GenerationThumbnailCache.publish(cg, for: gen, epoch: epoch) else { return nil }
+        } catch {
+            await thumbnailCleanupFailed()
+            return nil
+        }
+        guard !Task.isCancelled, FileManager.default.fileExists(atPath: gen.imageURL.path) else { return nil }
         return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
     }
 
+    private func thumbnailCleanupFailed() {
+        setLocalizedError("Thumbnail cache update or cleanup failed. Cleanup is incomplete; try again.")
+        AppLog.error("Thumbnail cache update or cleanup failed (1 item)")
+    }
+
     private nonisolated static func thumbnailURL(for gen: Generation) -> URL {
-        AppPaths.thumbnails.appendingPathComponent(gen.imageFileName)
+        StoredPath.displayURL(for: gen.imageFileName, in: AppPaths.thumbnails)
     }
 }

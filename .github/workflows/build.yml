@@ -3,10 +3,6 @@ name: build
 on:
   push:
     branches: [ main ]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'LICENSE'
   workflow_dispatch:
 
 permissions:
@@ -15,14 +11,14 @@ permissions:
 jobs:
   build:
     name: macOS build (xcodebuild + Metal)
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
       # Package.swift pins the engine as a local sibling checkout (../flux-2-swift-mlx-patched):
-      # upstream v2.4.0 + the vendored patches (RoPE-cache fix, DOP caption fix). Temporary
-      # until upstream ships them. Patches apply in filename order — keep the 000N- prefixes.
+      # upstream v2.4.0 plus the vendored engine fixes, until upstream ships them.
+      # Patches apply in filename order, so keep the 000N- prefixes.
       - name: Set up engine fork (upstream v2.4.0 + vendored patches)
         run: |
           git clone --branch v2.4.0 --depth 1 https://github.com/VincentGourbin/flux-2-swift-mlx.git "$GITHUB_WORKSPACE/../flux-2-swift-mlx-patched"
@@ -31,19 +27,31 @@ jobs:
             git -C "$GITHUB_WORKSPACE/../flux-2-swift-mlx-patched" apply "$p"
           done
 
-      - name: Select newest Xcode
+      # The app and its build checks are compiled with Xcode 27. Never pick a beta or release
+      # candidate, and stop with a clear message when the image has no suitable Xcode.
+      - name: Select newest released Xcode 27 or later
         run: |
-          latest=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          latest=$(ls -d /Applications/Xcode*.app | grep -viE 'beta|_rc|release.candidate' | sort -V | tail -1)
           echo "Selecting $latest"
           sudo xcode-select -s "$latest/Contents/Developer"
           xcodebuild -version
+          major=$(xcodebuild -version | sed -n 's/^Xcode \([0-9]*\).*/\1/p')
+          if [ "${major:-0}" -lt 27 ]; then echo "::error::Xcode 27 or later is required (selected $latest)"; exit 1; fi
 
-      - name: Download Metal Toolchain (Xcode 26+)
+      - name: Download Metal Toolchain
         run: xcodebuild -downloadComponent MetalToolchain || echo "::warning::MetalToolchain download returned non-zero (may already be present)"
 
       - name: Resolve Swift packages
-        run: xcodebuild -resolvePackageDependencies -scheme Typhoonminigen
+        run: xcodebuild -resolvePackageDependencies -scheme Typhoonminigen -derivedDataPath .build-ci
 
+      # A shared runner is a slow virtual machine without a real Mac's graphics services, so the
+      # build plug-in leaves the runtime suites that need them to the Mac that builds a release
+      # (tools/check_build_preflight.sh).
+      - name: Mark the hosted runner
+        run: touch .hosted-runner
+
+      # A direct Xcode build: the executable target's build-tool plug-in runs the mandatory
+      # safety and regression checks as part of it.
       - name: Build
         run: |
           set -o pipefail

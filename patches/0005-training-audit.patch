@@ -1,0 +1,759 @@
+diff --git a/Sources/Flux2Core/Training/Control/TrainingController.swift b/Sources/Flux2Core/Training/Control/TrainingController.swift
+--- a/Sources/Flux2Core/Training/Control/TrainingController.swift
++++ b/Sources/Flux2Core/Training/Control/TrainingController.swift
+@@ -130,8 +130,7 @@
+         FileManager.default.createFile(atPath: pauseFileURL.path, contents: nil)
+         lock.unlock()
+ 
+-        // Notify AFTER releasing lock to avoid deadlock
+-        notifyObservers { $0.trainingStatusChanged(.paused) }
++        // Requested is not yet paused. The worker reports the actual barrier.
+     }
+ 
+     public func resume() {
+@@ -260,6 +259,16 @@
+         print("▶️  Training resumed")
+ 
+         return true
++    }
++
++    /// Cooperative preparation boundary. Stop exits without inventing an untrained checkpoint;
++    /// pause retains only the completed preparation work and reports an actual pause.
++    public func preparationBarrier() async throws {
++        try Task.checkCancellation()
++        if shouldStop() { throw CancellationError() }
++        if shouldPause(), !waitWhilePaused() { throw CancellationError() }
++        try Task.checkCancellation()
++        if shouldStop() { throw CancellationError() }
+     }
+ 
+     // MARK: - State Updates (called by training loop)
+diff --git a/Sources/Flux2Core/Training/Control/TrainingSession.swift b/Sources/Flux2Core/Training/Control/TrainingSession.swift
+--- a/Sources/Flux2Core/Training/Control/TrainingSession.swift
++++ b/Sources/Flux2Core/Training/Control/TrainingSession.swift
+@@ -107,28 +107,35 @@
+         cachedLatents: [CachedLatentEntry],
+         cachedEmbeddings: [String: CachedEmbeddingEntry],
+         vae: AutoencoderKLFlux2? = nil,  // DEPRECATED: Not used, pass nil
+-        textEncoder: ((String) async throws -> MLXArray)? = nil
++        textEncoder: ((String) async throws -> MLXArray)? = nil,
++        weightsOnlyResume: Bool = false
+     ) async throws {
+ 
+-        guard status == .idle || status == .completed || status == .failed else {
++        guard trainer == nil, status == .idle || status == .running || status == .completed || status == .failed else {
+             throw SessionError.alreadyRunning
+         }
+ 
+         // Check for resume
+-        let (startStep, optimizerState) = try resolveResumeMode(
++        let (startStep, savedOptimizerState, restoredState) = try resolveResumeMode(
+             resumeMode: resumeMode,
+             config: config,
+             modelType: modelType
+         )
+ 
++        if restoredState != nil, savedOptimizerState == nil, !weightsOnlyResume {
++            throw SessionError.missingOptimizerState
++        }
++        let optimizerState = weightsOnlyResume ? nil : savedOptimizerState
++
+         // Create trainer with controller
+-        var trainerConfig = config
++        let trainerConfig = config
+         let trainer = SimpleLoRATrainer(
+             config: trainerConfig,
+             modelType: modelType,
+             controller: controller
+         )
+         self.trainer = trainer
++        defer { self.trainer = nil }
+ 
+         // Initialize training state
+         let configHash = TrainingState.hashConfig(
+@@ -139,7 +146,7 @@
+             datasetPath: config.outputDir.path
+         )
+ 
+-        var initialState = TrainingState(
++        var initialState = restoredState ?? TrainingState(
+             currentStep: startStep,
+             totalSteps: config.maxSteps,
+             rngSeed: config.validationSeed,
+@@ -149,6 +156,7 @@
+             loraAlpha: config.alpha
+         )
+ 
++        initialState.totalSteps = config.maxSteps
+         controller.updateState(initialState)
+         controller.setStatus(.running)
+ 
+@@ -161,7 +169,9 @@
+                 vae: vae,
+                 textEncoder: textEncoder,
+                 startStep: startStep,
+-                optimizerState: optimizerState
++                optimizerState: optimizerState,
++                resumedState: restoredState,
++                restoreAccumulatedGradients: !weightsOnlyResume
+             )
+             controller.notifyFinished(success: true, message: "Training completed successfully")
+         } catch {
+@@ -217,7 +227,7 @@
+         resumeMode: ResumeMode,
+         config: SimpleLoRAConfig,
+         modelType: Flux2Model
+-    ) throws -> (startStep: Int, optimizerState: URL?) {
++    ) throws -> (startStep: Int, optimizerState: URL?, state: TrainingState?) {
+ 
+         switch resumeMode {
+         case .fresh:
+@@ -227,19 +237,20 @@
+                     "Checkpoint exists at step \(latest.step). Use .autoResume or .forceFresh"
+                 )
+             }
+-            return (startStep: 0, optimizerState: nil)
++            return (startStep: 0, optimizerState: nil, state: nil)
+ 
+         case .forceFresh:
+-            return (startStep: 0, optimizerState: nil)
++            return (startStep: 0, optimizerState: nil, state: nil)
+ 
+         case .autoResume:
+             guard let latest = TrainingState.findLatestCheckpoint(in: config.outputDir) else {
+                 print("No checkpoint found, starting fresh")
+-                return (startStep: 0, optimizerState: nil)
++                return (startStep: 0, optimizerState: nil, state: nil)
+             }
+ 
+             // Load and verify state
+             let state = try TrainingState.load(from: latest.stateURL)
++            guard state.currentStep == latest.step else { throw SessionError.invalidState("Checkpoint step disagrees with state") }
+             try verifyCheckpointCompatibility(state: state, config: config, modelType: modelType)
+ 
+             let checkpointDir = latest.stateURL.deletingLastPathComponent()
+@@ -248,7 +259,8 @@
+             print("Resuming from checkpoint at step \(latest.step)")
+             return (
+                 startStep: latest.step,
+-                optimizerState: FileManager.default.fileExists(atPath: optimizerStateURL.path) ? optimizerStateURL : nil
++                optimizerState: FileManager.default.fileExists(atPath: optimizerStateURL.path) ? optimizerStateURL : nil,
++                state: state
+             )
+ 
+         case .fromStep(let step):
+@@ -260,6 +272,7 @@
+             }
+ 
+             let state = try TrainingState.load(from: stateURL)
++            guard state.currentStep == step else { throw SessionError.invalidState("Checkpoint step disagrees with state") }
+             try verifyCheckpointCompatibility(state: state, config: config, modelType: modelType)
+ 
+             let optimizerStateURL = checkpointDir.appendingPathComponent("optimizer_state.safetensors")
+@@ -267,7 +280,8 @@
+             print("Resuming from checkpoint at step \(step)")
+             return (
+                 startStep: step,
+-                optimizerState: FileManager.default.fileExists(atPath: optimizerStateURL.path) ? optimizerStateURL : nil
++                optimizerState: FileManager.default.fileExists(atPath: optimizerStateURL.path) ? optimizerStateURL : nil,
++                state: state
+             )
+         }
+     }
+diff --git a/Sources/Flux2Core/Training/Control/TrainingState.swift b/Sources/Flux2Core/Training/Control/TrainingState.swift
+--- a/Sources/Flux2Core/Training/Control/TrainingState.swift
++++ b/Sources/Flux2Core/Training/Control/TrainingState.swift
+@@ -9,8 +9,12 @@
+ 
+     // MARK: - Progress
+ 
+-    /// Current training step (1-based)
++    /// Number of completed training iterations (optimizer updates can be less frequent).
+     public var currentStep: Int
++
++    /// Actual optimizer updates, independent of gradient accumulation. nil in legacy checkpoints.
++    public var optimizerUpdates: Int?
++    public var accumulatedGradientSteps: Int?
+ 
+     /// Total steps planned
+     public var totalSteps: Int
+@@ -102,7 +106,7 @@
+         self.currentEpoch = currentEpoch
+         self.totalEpochs = totalEpochs
+         self.recentLosses = []
+-        self.bestLoss = Float.infinity
++        self.bestLoss = Float.greatestFiniteMagnitude
+         self.bestLossStep = 0
+         self.startedAt = Date()
+         self.lastCheckpointAt = nil
+@@ -120,6 +124,7 @@
+ 
+     /// Record a loss value
+     public mutating func recordLoss(_ loss: Float, maxHistory: Int = 100) {
++        guard loss.isFinite else { return }
+         recentLosses.append(loss)
+         if recentLosses.count > maxHistory {
+             recentLosses.removeFirst()
+@@ -133,7 +138,7 @@
+ 
+     /// Record a checkpoint
+     public mutating func recordCheckpoint(step: Int) {
+-        checkpointSteps.append(step)
++        if !checkpointSteps.contains(step) { checkpointSteps.append(step) }
+         lastCheckpointAt = Date()
+     }
+ 
+@@ -145,7 +150,7 @@
+         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+         encoder.dateEncodingStrategy = .iso8601
+         let data = try encoder.encode(self)
+-        try data.write(to: url)
++        try data.write(to: url, options: .atomic)
+     }
+ 
+     /// Load state from JSON file
+@@ -172,7 +177,9 @@
+                 guard let stepStr = name.split(separator: "_").last,
+                       let step = Int(stepStr) else { return nil }
+                 let stateURL = dir.appendingPathComponent("training_state.json")
+-                guard fm.fileExists(atPath: stateURL.path) else { return nil }
++                guard step >= 0, fm.fileExists(atPath: stateURL.path),
++                      fm.fileExists(atPath: dir.appendingPathComponent("lora.safetensors").path),
++                      let state = try? Self.load(from: stateURL), state.currentStep == step else { return nil }
+                 return (step: step, url: stateURL)
+             }
+             .sorted { $0.step > $1.step }
+diff --git a/Sources/Flux2Core/Training/LoRATrainingHelper.swift b/Sources/Flux2Core/Training/LoRATrainingHelper.swift
+--- a/Sources/Flux2Core/Training/LoRATrainingHelper.swift
++++ b/Sources/Flux2Core/Training/LoRATrainingHelper.swift
+@@ -510,6 +510,7 @@
+         textEncoderLoader: @Sendable @escaping () async throws -> TrainingTextEncoder,
+         triggerWord: String? = nil,
+         maxResolution: Int? = nil,
++        control: TrainingController? = nil,
+         progressCallback: (@Sendable (String, Int, Int) -> Void)? = nil
+     ) async throws -> (latents: [CachedLatentEntry], embeddings: [String: CachedEmbeddingEntry]) {
+ 
+@@ -520,6 +521,7 @@
+         // ============================================================
+         // PHASE 1: Encode images with VAE (then unload)
+         // ============================================================
++        try await control?.preparationBarrier()
+         progressCallback?("Loading VAE...", 0, total)
+ 
+         let vae = try await vaeLoader()
+@@ -528,6 +530,7 @@
+         progressCallback?("Encoding latents", 0, total)
+ 
+         for (index, trainingImage) in images.enumerated() {
++            try await control?.preparationBarrier()
+             // Resize and encode with optional max resolution limit
+             let resizedImage = resizeToValidDimensions(trainingImage.image, maxResolution: maxResolution)
+             let imageArray = cgImageToMLXArray(resizedImage)
+@@ -562,6 +565,7 @@
+         // ============================================================
+         // PHASE 2: Encode captions with text encoder (then unload)
+         // ============================================================
++        try await control?.preparationBarrier()
+         progressCallback?("Loading text encoder...", 0, total)
+ 
+         let textEncoder = try await textEncoderLoader()
+@@ -589,6 +593,7 @@
+ 
+         // Encode each unique caption
+         for (index, caption) in uniqueCaptions.enumerated() {
++            try await control?.preparationBarrier()
+             let embedding = try textEncoder.encodeForTraining(caption)
+             cachedEmbeddings[caption] = CachedEmbeddingEntry(
+                 caption: caption,
+@@ -613,6 +618,7 @@
+         // ============================================================
+         // Ready for training - only transformer needs to be loaded
+         // ============================================================
++        try await control?.preparationBarrier()
+         progressCallback?("Ready", total, total)
+ 
+         return (latents: cachedLatents, embeddings: cachedEmbeddings)
+diff --git a/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift b/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
+--- a/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
++++ b/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
+@@ -227,7 +227,9 @@
+         vae: AutoencoderKLFlux2? = nil,
+         textEncoder: ((String) async throws -> MLXArray)? = nil,
+         startStep: Int = 0,
+-        optimizerState: URL? = nil
++        optimizerState: URL? = nil,
++        resumedState: TrainingState? = nil,
++        restoreAccumulatedGradients: Bool = true
+     ) async throws {
+         guard !cachedLatents.isEmpty else {
+             throw SimpleLoRATrainerError.noLatents
+@@ -251,7 +253,7 @@
+             learningRate: config.learningRate,
+             datasetPath: config.outputDir.path
+         )
+-        trainingState = TrainingState(
++        trainingState = resumedState ?? TrainingState(
+             currentStep: startStep,
+             totalSteps: config.maxSteps,
+             rngSeed: config.validationSeed,
+@@ -260,6 +262,10 @@
+             loraRank: config.rank,
+             loraAlpha: config.alpha
+         )
++
++        trainingState?.totalSteps = config.maxSteps
++        defer { isRunning = false }
++        try await controller?.preparationBarrier()
+ 
+         print("=".repeating(60))
+         print("SimpleLoRATrainer - Ostris-compatible training")
+@@ -325,6 +331,7 @@
+         print("  Cached \(uniqueResolutions.count) resolutions\(hasI2ISamples ? " (with I2I reference IDs)" : "")")
+         print()
+ 
++        try await controller?.preparationBarrier()
+         // Generate baseline images (WITHOUT LoRA) for comparison
+         // Only on fresh start (not resume)
+         if startStep == 0 && !config.validationPrompts.isEmpty {
+@@ -341,6 +348,7 @@
+             }
+         }
+ 
++        try await controller?.preparationBarrier()
+         // Inject LoRA into transformer
+         print("Injecting LoRA...")
+         transformer.applyLoRA(
+@@ -350,7 +358,7 @@
+         )
+ 
+         // Load checkpoint weights if resuming
+-        if startStep > 0, let optimizerStatePath = optimizerState {
++        if let optimizerStatePath = optimizerState {
+             // Use the optimizer state path to find the checkpoint directory
+             // This is more robust than reconstructing from startStep
+             let checkpointDir = optimizerStatePath.deletingLastPathComponent()
+@@ -358,7 +366,7 @@
+             print("Loading LoRA weights from checkpoint...")
+             try loadLoRACheckpoint(transformer: transformer, from: loraPath)
+             print("  Loaded from: \(checkpointDir.lastPathComponent)/\(loraPath.lastPathComponent)")
+-        } else if startStep > 0 {
++        } else if startStep > 0 || resumedState != nil {
+             // Fallback: construct path from step number (for backwards compatibility)
+             let checkpointDir = config.outputDir.appendingPathComponent("checkpoint_\(String(format: "%06d", startStep))")
+             let loraPath = checkpointDir.appendingPathComponent("lora.safetensors")
+@@ -382,10 +390,12 @@
+             weightDecay: config.weightDecay
+         )
+ 
++        optimizer.prepare(parameters: transformer.trainableParameters())
++
+         // Load optimizer state if resuming
+         if let optimizerStateURL = optimizerState {
+             print("Loading optimizer state from checkpoint...")
+-            try loadOptimizerState(optimizer: optimizer, from: optimizerStateURL)
++            try loadOptimizerState(optimizer: optimizer, from: optimizerStateURL, parameters: transformer.trainableParameters())
+             print("  Optimizer state restored")
+             print()
+         }
+@@ -493,6 +503,7 @@
+                 // (filename keys can map many entries to the same caption)
+                 var embeddingByCaptionText: [String: MLXArray] = [:]
+                 for (key, preservationCaption) in captionToPreservationCaption {
++                    try await controller?.preparationBarrier()
+                     // Skip if already encoded (same key)
+                     if preservationEmbeddings[key] == nil {
+                         do {
+@@ -614,6 +625,16 @@
+ 
+         // Gradient accumulation state
+         var accumulatedGrads: NestedDictionary<String, MLXArray>? = nil
++        if restoreAccumulatedGradients, let count = resumedState?.accumulatedGradientSteps, count > 0 {
++            let path = config.outputDir.appendingPathComponent("checkpoint_\(String(format: "%06d", startStep))/accumulated_gradients.safetensors")
++            let values = try loadArrays(url: path)
++            let parameters = Dictionary(uniqueKeysWithValues: transformer.trainableParameters().flattened())
++            guard Set(values.keys) == Set(parameters.keys), values.allSatisfy({ key, value in
++                value.shape == parameters[key]!.shape && value.dtype == parameters[key]!.dtype
++            }) else { throw TrainingSession.SessionError.invalidState("Accumulated gradient structure differs") }
++            accumulatedGrads = .unflattened(values)
++        }
++        let previousTrainingTime = trainingState?.totalTrainingTime ?? 0
+ 
+         // Track timing for ETA
+         let trainingStartTime = Date()
+@@ -630,10 +651,6 @@
+         }
+         let firstStep = startStep + 1
+         for step in firstStep...config.maxSteps {
+-            // Update current step FIRST (before stop/pause checks so checkpoint has correct step)
+-            currentStep = step
+-            trainingState?.currentStep = step
+-
+             // Check for stop request (from controller or internal flag)
+             if shouldStop { break }
+             if let ctrl = controller {
+@@ -644,14 +661,13 @@
+                 if ctrl.shouldStop() {
+                     print("\n🛑 Stop requested, saving checkpoint...")
+                     // Save final checkpoint before stopping
+-                    try await saveCheckpoint(step: step, transformer: transformer, optimizer: optimizer)
++                    try await saveCheckpoint(step: currentStep, transformer: transformer, optimizer: optimizer, accumulatedGrads: accumulatedGrads)
+                     break
+                 }
+                 // Check for pause - save checkpoint BEFORE entering pause
+                 if ctrl.shouldPause() {
+                     print("\n⏸️  Pause requested, saving checkpoint first...")
+-                    let pauseCheckpointDir = config.outputDir.appendingPathComponent("checkpoint_\(String(format: "%06d", step))")
+-                    try await saveCheckpoint(step: step, transformer: transformer, optimizer: optimizer, isPauseCheckpoint: true)
++                    try await saveCheckpoint(step: currentStep, transformer: transformer, optimizer: optimizer, accumulatedGrads: accumulatedGrads)
+                     print("   Checkpoint saved. You can safely quit or wait for resume.")
+ 
+                     // Now wait while paused
+@@ -660,9 +676,8 @@
+                         break
+                     }
+ 
+-                    // Resumed from pause - delete the pause checkpoint (only kept if stopped)
+-                    print("▶️  Resuming training, cleaning up pause checkpoint...")
+-                    try? FileManager.default.removeItem(at: pauseCheckpointDir)
++                    // A pause checkpoint is a valid retained checkpoint, including when it
++                    // coincides with a regular or published checkpoint. Never delete it here.
+                 }
+             }
+             
+@@ -698,9 +713,13 @@
+                 shouldUpdate: shouldUpdate
+             )
+             
+-            // Update training state
++            // Only a completed trainStep advances the durable iteration counter.
++            currentStep = step
++            trainingState?.currentStep = step
++            trainingState?.optimizerUpdates = optimizer.step
++            trainingState?.accumulatedGradientSteps = shouldUpdate ? 0 : (step % config.gradientAccumulationSteps)
+             trainingState?.recordLoss(mainLoss)
+-            trainingState?.totalTrainingTime = Date().timeIntervalSince(trainingStartTime)
++            trainingState?.totalTrainingTime = previousTrainingTime + Date().timeIntervalSince(trainingStartTime)
+ 
+             // Log progress
+             if step % config.logEveryNSteps == 0 || step == firstStep {
+@@ -742,7 +761,7 @@
+             let isScheduledCheckpoint = step % config.saveEveryNSteps == 0
+             let shouldCheckpoint = isScheduledCheckpoint || isManualCheckpoint
+             if shouldCheckpoint {
+-                try await saveCheckpoint(step: step, transformer: transformer, optimizer: optimizer)
++                try await saveCheckpoint(step: step, transformer: transformer, optimizer: optimizer, accumulatedGrads: accumulatedGrads)
+ 
+                 // Generate validation images using DISTILLED model (much better quality with few steps)
+                 // Also generate on manual checkpoint (not just scheduled validation intervals)
+@@ -800,7 +819,7 @@
+         width: Int,
+         height: Int,
+         transformer: Flux2Transformer2DModel,
+-        optimizer: AdamW,
++        optimizer: ResumableAdamW,
+         accumulatedGrads: inout NestedDictionary<String, MLXArray>?,
+         shouldUpdate: Bool = true
+     ) throws -> (mainLoss: Float, dopLoss: Float?) {
+@@ -1481,39 +1500,30 @@
+         step: Int,
+         transformer: Flux2Transformer2DModel,
+         optimizer: ResumableAdamW,
+-        isPauseCheckpoint: Bool = false
++        accumulatedGrads: NestedDictionary<String, MLXArray>? = nil
+     ) async throws {
+-        // Create checkpoint subdirectory
+-        let checkpointDir = config.outputDir.appendingPathComponent(
+-            "checkpoint_\(String(format: "%06d", step))"
+-        )
+-        try FileManager.default.createDirectory(at: checkpointDir, withIntermediateDirectories: true)
+-
+-        // 1. Save LoRA weights
+-        let loraPath = checkpointDir.appendingPathComponent("lora.safetensors")
+-        try saveLoRAWeights(from: transformer, to: loraPath)
+-
+-        // 2. Save optimizer state
+-        let optimizerPath = checkpointDir.appendingPathComponent("optimizer_state.safetensors")
+-        try saveOptimizerState(optimizer: optimizer, to: optimizerPath)
+-
+-        // 3. Save training state
++        let fm = FileManager.default
++        let checkpointDir = config.outputDir.appendingPathComponent("checkpoint_\(String(format: "%06d", step))")
++        // Repeated Pause/Stop at the same completed step must preserve validation/publish data.
++        if fm.fileExists(atPath: checkpointDir.appendingPathComponent("training_state.json").path) { return }
++        let staging = config.outputDir.appendingPathComponent(".checkpoint-\(UUID().uuidString)")
++        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
++        defer { try? fm.removeItem(at: staging) }
++        try saveLoRAWeights(from: transformer, to: staging.appendingPathComponent("lora.safetensors"))
++        try saveOptimizerState(optimizer: optimizer, to: staging.appendingPathComponent("optimizer_state.safetensors"))
++        if let accumulatedGrads {
++            try save(arrays: Dictionary(uniqueKeysWithValues: accumulatedGrads.flattened()),
++                     url: staging.appendingPathComponent("accumulated_gradients.safetensors"))
++        }
+         trainingState?.recordCheckpoint(step: step)
+         trainingState?.optimizerStatePath = "optimizer_state.safetensors"
+-        let statePath = checkpointDir.appendingPathComponent("training_state.json")
+-        try trainingState?.save(to: statePath)
+-
+-        // 4. Mark as pause checkpoint if applicable (will be deleted on resume)
+-        if isPauseCheckpoint {
+-            let markerPath = checkpointDir.appendingPathComponent(".pause_checkpoint")
+-            FileManager.default.createFile(atPath: markerPath.path, contents: nil)
+-        }
+-
+-        let checkpointType = isPauseCheckpoint ? "pause " : ""
+-        print("  💾 \(checkpointType.capitalized)Checkpoint saved: checkpoint_\(String(format: "%06d", step))/")
+-        fflush(stdout)
+-
+-        // Notify controller
++        try trainingState?.save(to: staging.appendingPathComponent("training_state.json"))
++        // An incomplete legacy directory is kept for recovery; only a complete staging directory
++        // is ever exposed under a resumable checkpoint name.
++        if fm.fileExists(atPath: checkpointDir.path) {
++            try fm.moveItem(at: checkpointDir, to: config.outputDir.appendingPathComponent(".incomplete-\(UUID().uuidString)"))
++        }
++        try fm.moveItem(at: staging, to: checkpointDir)
+         controller?.notifyCheckpointSaved(step: step, path: checkpointDir)
+     }
+ 
+@@ -1530,12 +1540,12 @@
+     }
+ 
+     /// Load optimizer state
+-    private func loadOptimizerState(optimizer: ResumableAdamW, from path: URL) throws {
++    private func loadOptimizerState(optimizer: ResumableAdamW, from path: URL, parameters: ModuleParameters) throws {
+         // Load state arrays
+         let stateArrays = try loadArrays(url: path)
+ 
+         // Restore optimizer state
+-        try optimizer.restoreState(from: stateArrays)
++        try optimizer.restoreState(from: stateArrays, parameters: parameters)
+         Flux2Debug.log("[SimpleLoRATrainer] Loaded optimizer state from checkpoint")
+     }
+ 
+@@ -1658,6 +1668,7 @@
+ 
+         // Generate images for each validation prompt
+         for (index, promptConfig) in config.validationPrompts.enumerated() {
++            try await controller?.preparationBarrier()
+             // Build the actual prompt (with or without trigger)
+             let prompt: String
+             if promptConfig.applyTrigger, let trigger = config.triggerWord {
+@@ -1776,8 +1787,10 @@
+         )
+         try pipeline!.loadLoRA(loraConfig)
+ 
++        var generatedImages: [URL] = []
+         // Generate images for each validation prompt
+         for (index, promptConfig) in config.validationPrompts.enumerated() {
++            try await controller?.preparationBarrier()
+             // Build the actual prompt (with or without trigger)
+             let prompt: String
+             if promptConfig.applyTrigger, let trigger = config.triggerWord {
+@@ -1829,6 +1842,11 @@
+                 // Save to checkpoint subdirectory
+                 let imagePath = checkpointDir.appendingPathComponent("prompt_\(index)\(triggerSuffix)\(i2iSuffix)_512x512.png")
+                 try saveImage(result.image, to: imagePath)
++                generatedImages.append(imagePath)
++                // Persist incrementally: even interruption after one preview leaves a usable manifest.
++                try JSONEncoder().encode(generatedImages.map(\.lastPathComponent)).write(
++                    to: checkpointDir.appendingPathComponent("validation_images.json"), options: .atomic)
++                controller?.notifyValidationCompleted(step: step, images: generatedImages)
+                 print("      Saved: \(imagePath.lastPathComponent)")
+             }
+ 
+@@ -1860,6 +1878,11 @@
+                 // Save to checkpoint subdirectory
+                 let imagePath = checkpointDir.appendingPathComponent("prompt_\(index)\(triggerSuffix)\(i2iSuffix)_1024x1024.png")
+                 try saveImage(result.image, to: imagePath)
++                generatedImages.append(imagePath)
++                // Persist incrementally: even interruption after one preview leaves a usable manifest.
++                try JSONEncoder().encode(generatedImages.map(\.lastPathComponent)).write(
++                    to: checkpointDir.appendingPathComponent("validation_images.json"), options: .atomic)
++                controller?.notifyValidationCompleted(step: step, images: generatedImages)
+                 print("      Saved: \(imagePath.lastPathComponent)")
+             }
+         }
+diff --git a/Sources/Flux2Core/Training/Optimizer/ResumableAdamW.swift b/Sources/Flux2Core/Training/Optimizer/ResumableAdamW.swift
+--- a/Sources/Flux2Core/Training/Optimizer/ResumableAdamW.swift
++++ b/Sources/Flux2Core/Training/Optimizer/ResumableAdamW.swift
+@@ -6,106 +6,96 @@
+ import MLXNN
+ import MLXOptimizers
+ 
+-/// AdamW optimizer with support for saving and restoring optimizer state
+-/// This enables proper checkpoint resume without losing momentum/variance history
+-public final class ResumableAdamW: AdamW {
++/// AdamW with named, restorable moments. Uses the pinned MLX AdamW equation
++/// (decoupled weight decay, no bias correction); no private MLX state or ordering assumptions.
++public final class ResumableAdamW: Optimizer {
++    public var learningRate: Float
++    public let betas: (Float, Float)
++    public let eps: Float
++    public let weightDecay: Float
++    private var moments: [String: (MLXArray, MLXArray)] = [:]
++    private var updateCount = MLXArray(Int64(0))
++    public var step: Int { Int(updateCount.item(Int64.self)) }
+ 
+-    /// Step counter for bias correction (not used in MLX's Adam, but useful for logging)
+-    public private(set) var step: Int = 0
+-
+-    /// Initialize the optimizer
+-    public override init(
+-        learningRate: Float,
+-        betas: (Float, Float) = (0.9, 0.999),
+-        eps: Float = 1e-8,
+-        weightDecay: Float = 0.01
+-    ) {
+-        super.init(learningRate: learningRate, betas: betas, eps: eps, weightDecay: weightDecay)
++    public init(learningRate: Float, betas: (Float, Float) = (0.9, 0.999),
++                eps: Float = 1e-8, weightDecay: Float = 0.01) {
++        self.learningRate = learningRate
++        self.betas = betas
++        self.eps = eps
++        self.weightDecay = weightDecay
+     }
+ 
+-    /// Override update to track step count
+-    public override func applySingle(
+-        gradient: MLXArray,
+-        parameter: MLXArray,
+-        state: TupleState
+-    ) -> (MLXArray, TupleState) {
+-        step += 1
+-        return super.applySingle(gradient: gradient, parameter: parameter, state: state)
++    /// Initialize all trainable keys before compiling, so innerState has a stable layout.
++    public func prepare(parameters: ModuleParameters) {
++        for (key, value) in parameters.flattened() where moments[key] == nil {
++            moments[key] = (MLXArray.zeros(like: value), MLXArray.zeros(like: value))
++        }
+     }
+ 
+-    // MARK: - State Serialization
+-
+-    /// Save optimizer state to a dictionary of MLXArrays
+-    /// The state includes first moment (m) and second moment (v) for each parameter
+-    public func saveState() -> [String: MLXArray] {
+-        var stateDict: [String: MLXArray] = [:]
+-
+-        // Save step count
+-        stateDict["_step"] = MLXArray([Int32(step)])
+-
+-        // Get all state arrays using innerState()
+-        let stateArrays = innerState()
+-
+-        // innerState() returns flattened arrays: [m1, v1, m2, v2, ...]
+-        // Save them with indexed keys
+-        for (index, array) in stateArrays.enumerated() {
+-            stateDict["state_\(index)"] = array
+-        }
+-
+-        // Save count for verification
+-        stateDict["_count"] = MLXArray([Int32(stateArrays.count)])
+-
+-        return stateDict
++    public func innerState() -> [MLXArray] {
++        [updateCount] + moments.keys.sorted().flatMap { [moments[$0]!.0, moments[$0]!.1] }
+     }
+ 
+-    /// Restore optimizer state from a dictionary of MLXArrays
+-    /// Note: The model must have the same structure as when the state was saved
+-    /// This should be called AFTER the first optimizer update to ensure stateStorage is populated
+-    public func restoreState(from stateDict: [String: MLXArray]) throws {
+-        // Restore step count
+-        if let stepArray = stateDict["_step"] {
+-            step = Int(stepArray.item(Int32.self))
++    public func update(model: Module, gradients: ModuleParameters) {
++        let parameters = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
++        var updated: [String: MLXArray] = [:]
++        for (key, gradient) in gradients.flattened() {
++            guard let parameter = parameters[key] else { preconditionFailure("Unknown optimizer parameter") }
++            let previous = moments[key] ?? (MLXArray.zeros(like: parameter), MLXArray.zeros(like: parameter))
++            let m = betas.0 * previous.0 + (1 - betas.0) * gradient
++            let v = betas.1 * previous.1 + (1 - betas.1) * square(gradient)
++            updated[key] = parameter * (1 - learningRate * weightDecay) - learningRate * m / (sqrt(v) + eps)
++            moments[key] = (m, v)
+         }
++        updateCount = updateCount + 1
++        model.update(parameters: .unflattened(updated))
++    }
+ 
+-        // Get expected count
+-        guard let countArray = stateDict["_count"] else {
+-            throw ResumableAdamWError.invalidStateFormat("Missing _count key")
++    public func saveState() -> [String: MLXArray] {
++        var result: [String: MLXArray] = [
++            "_format": MLXArray(Int32(2)), "_updates": updateCount,
++            "_hyperparameters": MLXArray([learningRate, betas.0, betas.1, eps, weightDecay])
++        ]
++        for (key, pair) in moments { result["m.\(key)"] = pair.0; result["v.\(key)"] = pair.1 }
++        return result
++    }
++
++    /// Validate the whole state before replacing anything. Legacy indexed arrays cannot
++    /// prove their parameter mapping; callers must explicitly choose weights-only for those.
++    public func restoreState(from state: [String: MLXArray], parameters: ModuleParameters) throws {
++        guard let version = state["_format"], version.dtype == .int32, version.size == 1,
++              version.item(Int32.self) == 2,
++              let count = state["_updates"], count.dtype == .int64, count.size == 1,
++              count.item(Int64.self) >= 0,
++              let hyper = state["_hyperparameters"], hyper.dtype == .float32, hyper.shape == [5],
++              hyper.asArray(Float.self) == [learningRate, betas.0, betas.1, eps, weightDecay] else {
++            throw ResumableAdamWError.invalidStateFormat("Unsupported optimizer format or hyperparameters; choose weights-only continuation explicitly.")
+         }
+-        let expectedCount = Int(countArray.item(Int32.self))
+-
+-        // Verify we have the right number of state arrays
+-        var loadedArrays: [MLXArray] = []
+-        for i in 0..<expectedCount {
+-            guard let array = stateDict["state_\(i)"] else {
+-                throw ResumableAdamWError.invalidStateFormat("Missing state_\(i) key")
++        var restored: [String: (MLXArray, MLXArray)] = [:]
++        var expected: Set<String> = ["_format", "_updates", "_hyperparameters"]
++        for (key, parameter) in parameters.flattened() {
++            let mKey = "m.\(key)", vKey = "v.\(key)"
++            expected.formUnion([mKey, vKey])
++            guard let m = state[mKey], let v = state[vKey],
++                  m.shape == parameter.shape, v.shape == parameter.shape,
++                  m.dtype == parameter.dtype, v.dtype == parameter.dtype,
++                  MLX.all(MLX.isFinite(m)).item(Bool.self), MLX.all(MLX.isFinite(v)).item(Bool.self),
++                  MLX.all(v .>= 0).item(Bool.self) else {
++                throw ResumableAdamWError.invalidStateFormat("Moment keys, shape, precision or values do not match the trainable parameters.")
+             }
+-            loadedArrays.append(array)
++            restored[key] = (m, v)
+         }
+-
+-        // Access stateStorage through the parent class
+-        // Since stateStorage is `internal`, we can't access it directly from outside the module
+-        // Instead, we need to use a workaround: modify the state during the next update
+-
+-        // For now, log what we would restore
+-        Flux2Debug.log("[ResumableAdamW] Would restore \(loadedArrays.count) state arrays from step \(step)")
+-
+-        // The state will be slightly suboptimal on resume, but the model weights are correct
+-        // A future MLX-Swift version should expose state restoration
++        guard Set(state.keys) == expected else {
++            throw ResumableAdamWError.invalidStateFormat("Optimizer parameter set differs from the current adapter.")
++        }
++        moments = restored
++        updateCount = count
+     }
+ }
+ 
+-// MARK: - Errors
+-
+ public enum ResumableAdamWError: LocalizedError {
+     case invalidStateFormat(String)
+-    case stateMismatch(expected: Int, got: Int)
+-
+     public var errorDescription: String? {
+-        switch self {
+-        case .invalidStateFormat(let reason):
+-            return "Invalid optimizer state format: \(reason)"
+-        case .stateMismatch(let expected, let got):
+-            return "Optimizer state mismatch: expected \(expected) arrays, got \(got)"
+-        }
++        switch self { case .invalidStateFormat(let reason): return "Invalid optimizer state: \(reason)" }
+     }
+ }

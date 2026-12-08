@@ -4,208 +4,277 @@ import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 
-/// Owns the user's own Library cards — add / update / delete / persist to custom-recipes.json.
-///
-/// A custom card IS a `SceneRecipe` (so it drives Generate + the queue through the exact same
-/// `loadScene`/`enqueueScene` path as a built-in, with zero render-path changes). Its id is a fresh
-/// `custom.rcp.<UUID>` — namespaced, filesystem-safe, and used verbatim as its preview filename.
-/// Unlike built-ins (which are hidden, never destroyed — see `LibraryVisibilityStore`), a custom
-/// card is DELETED permanently. Mirrors `CustomPresetStore` for chips.
 @MainActor
 @Observable
 final class CustomRecipeStore {
     static let shared = CustomRecipeStore()
-
     private(set) var items: [SceneRecipe] = []
-
-    /// Bumped whenever a card's preview jpg is written or removed. The Library keys its decoded-
-    /// preview cache entries AND per-card load tasks on this, so a cover changed mid-session
-    /// (card editor, "Use last render") self-invalidates without a manual cache flush — built-in
-    /// previews ship read-only in the bundle and always key on 0.
     private(set) var previewStamp = 0
-
-    private var fileURL: URL { AppPaths.customRecipesIndex }
-
-    init() {
-        // Per-record salvage + timestamped quarantine (CustomStoreJSON.load, below) — the old
-        // whole-array decode wiped EVERY card over one malformed record, and its single fixed-name
-        // backup was clobbered by each subsequent corruption event (evidence destroyed).
-        let loaded = CustomStoreJSON.load([SceneRecipe].self, from: fileURL, label: "custom-recipes")
-        // Namespace gate: ids are minted as "custom.rcp.<UUID>" (newID below) and the Library's
-        // ForEach mixes custom cards with built-ins by id — a hand-edited record carrying a
-        // built-in "rcp.*" id would produce DUPLICATE ForEach ids (undefined SwiftUI behavior)
-        // and shadow the built-in card. Drop (and log) anything outside the custom namespace.
-        items = loaded.filter { Self.isCustom($0.id) }
-        let dropped = loaded.count - items.count
-        if dropped > 0 {
-            AppLog.error("custom-recipes.json: dropped \(dropped) record(s) whose id is outside the 'custom.' namespace (would collide with built-in cards)")
-        }
-        sweepOrphanPreviews()
+    private var pendingPreviewSaves = 0
+    var hasPendingSave: Bool { pendingPreviewSaves > 0 }
+    private var rawLastError: String?
+    private(set) var lastErrorMessage: L10n.Message?
+    var lastError: String? {
+        get { lastErrorMessage.map(L10n.tr) ?? rawLastError }
+        set { rawLastError = newValue; lastErrorMessage = nil }
     }
+    private func setLastError(_ message: L10n.Message) { rawLastError = nil; lastErrorMessage = message }
+    private let fileURL: URL
+    private let previews: URL
+    private let checkpoint: (String) throws -> Void
 
-    /// Self-heal the previews folder: delete jpgs whose recipe id is no longer in the index.
-    /// A force-quit with the card editor open strands its staged preview ("Save as card" writes
-    /// the jpg BEFORE the recipe exists — see GenerateViewModel.draftCardFromCurrentState), and
-    /// nothing else ever reclaims it. Age-gated to 1h so we never race a LIVE editor session:
-    /// a preview written seconds ago for a draft that hasn't been saved yet must survive.
-    private func sweepOrphanPreviews() {
-        let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(at: AppPaths.customRecipePreviews,
-                                                      includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
-        let live = Set(items.map(\.id))
-        var swept = 0
-        for f in files where f.pathExtension.lowercased() == "jpg" {
-            let id = f.deletingPathExtension().lastPathComponent
-            guard !live.contains(id),
-                  let mod = try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-                  Date().timeIntervalSince(mod) > 3600 else { continue }
-            if (try? fm.removeItem(at: f)) != nil { swept += 1 }
-        }
-        if swept > 0 { AppLog.info("Card previews: swept \(swept) orphan jpg(s) with no matching recipe") }
+    init(fileURL: URL = AppPaths.customRecipesIndex, previews: URL = AppPaths.customRecipePreviews,
+         checkpoint: @escaping (String) throws -> Void = { _ in }) {
+        self.fileURL = fileURL; self.previews = previews; self.checkpoint = checkpoint
+        reload()
     }
-
-    static func isCustom(_ id: String) -> Bool { id.hasPrefix("custom.") }
-    /// A fresh, filesystem-safe card id (dots/hex/hyphens only) that doubles as its preview filename.
+    static func isCustom(_ id: String) -> Bool { id.hasPrefix("custom.") && StoredPath.isComponent(id) }
     static func newID() -> String { "custom.rcp.\(UUID().uuidString)" }
-
-    /// The user's own cards filed under a studio.
-    func recipes(in studioID: String) -> [SceneRecipe] {
-        items.filter { $0.studio == studioID }
+    private func reload() {
+        do {
+            let loaded = try StoredJSON.read([SceneRecipe].self, at: fileURL, fallback: [], allowedSidecarRoots: [previews])
+            items = loaded.filter { Self.isCustom($0.id) && StoredPath.isComponent($0.studio) }
+            if items.count != loaded.count { setLastError(L10n.message("Invalid card identifiers were ignored. The original index is preserved.")) }
+            try CustomRecipePreviewCleanup.removeOrphans(index: fileURL, previews: previews)
+            try ManagedReferenceStore.collectUnused(support: fileURL.deletingLastPathComponent())
+        } catch { setLastError(L10n.errorMessage(error)) }
     }
-
-    func add(_ recipe: SceneRecipe) {
-        items.append(recipe)
-        if persist() {
-            AppLog.info("Custom card added: \(recipe.title.prefix(40))")
-        } else {
-            // Don't claim a success the relaunch will silently contradict.
-            AppLog.error("Custom card NOT saved (write failed) — it will be lost on relaunch: \(recipe.title.prefix(40))")
-        }
-    }
-
-    func update(_ recipe: SceneRecipe) {
-        guard let i = items.firstIndex(where: { $0.id == recipe.id }) else { return }
-        items[i] = recipe
-        if !persist() { AppLog.error("Custom card update not persisted: \(recipe.title.prefix(40))") }
-    }
-
-    func remove(_ id: String) {
-        items.removeAll { $0.id == id }
-        Self.removePreview(for: id)   // drop the sidecar jpg too (also bumps previewStamp)
-        if !persist() { AppLog.error("Custom card removal not persisted — it may reappear on relaunch") }
-    }
-
-    /// Drop in-memory cards for Remove-all-data (the JSON + preview dir were just wiped on disk).
-    func reset() { items = [] }
+    func recipes(in studioID: String) -> [SceneRecipe] { items.filter { $0.studio == studioID } }
 
     @discardableResult
-    private func persist() -> Bool {
-        guard let data = try? JSONEncoder().encode(items) else { return false }
-        do { try data.write(to: fileURL, options: .atomic); return true }
-        catch { return false }
+    func save(_ recipe: SceneRecipe, removePreview: Bool = false) -> Bool {
+        persist(recipe, previewData: nil, updatePreview: removePreview)
     }
 
-    // MARK: Card previews (writable sidecar jpgs — built-in previews ship read-only in the bundle)
-
-    /// Write an image as a card's 320px preview jpg (matches the built-in ScenePreviews convention).
-    static func writePreview(_ image: CGImage, for id: String) {
-        let maxDim = 320.0
-        let scale = min(1.0, maxDim / Double(max(image.width, image.height)))
-        let tw = max(1, Int(Double(image.width) * scale)), th = max(1, Int(Double(image.height) * scale))
-        guard let ctx = CGContext(data: nil, width: tw, height: th, bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
-        ctx.interpolationQuality = .high
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: tw, height: th))
-        guard let scaled = ctx.makeImage() else { return }
-        let dest = AppPaths.customRecipePreview(for: id)
-        try? FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard let out = CGImageDestinationCreateWithURL(dest as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
-            AppLog.error("Card preview: destination create failed for \(id)")
-            return
-        }
-        CGImageDestinationAddImage(out, scaled, [kCGImageDestinationLossyCompressionQuality: 0.72] as CFDictionary)
-        if CGImageDestinationFinalize(out) {
-            shared.previewStamp += 1   // invalidate cached decodes of this card's old cover
-            AppLog.info("Card preview written \(tw)x\(th) for \(id)")
-        } else {
-            AppLog.error("Card preview finalize failed for \(id)")
+    /// Admission is synchronous so quit/close sees the save before its task starts.
+    /// Cancelling the returned task prevents the preview transaction from committing.
+    func save(_ recipe: SceneRecipe, previewFrom: URL?, removePreview: Bool = false) -> Task<Bool, Never> {
+        let operation: AppOperationGate.Lease
+        do { operation = try AppOperationGate.shared.beginOperation() }
+        catch { setLastError(L10n.errorMessage(error)); return Task { false } }
+        pendingPreviewSaves += 1
+        return Task { @MainActor in
+            defer { pendingPreviewSaves -= 1; operation.finish() }
+            do {
+                let data: Data?
+                if let previewFrom { data = try await Self.previewData(from: previewFrom) }
+                else { data = nil }
+                try Task.checkCancellation()
+                return persist(recipe, previewData: data, updatePreview: previewFrom != nil || removePreview)
+            } catch { setLastError(L10n.errorMessage(error)); return false }
         }
     }
 
-    /// Set a card's preview from an image file on disk (a gallery PNG, a dropped image…).
-    static func writePreview(fromFile url: URL, for id: String) {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
-            AppLog.error("Card preview: could not read image \(url.lastPathComponent)")
-            return
+    private func persist(_ recipe: SceneRecipe, previewData: Data?, updatePreview: Bool) -> Bool {
+        do {
+            let operation = try AppOperationGate.shared.beginOperation(); defer { operation.finish() }
+            let support = fileURL.deletingLastPathComponent()
+            let referenceLock = try ManagedReferenceStore.lease(support: support)
+            defer { referenceLock.unlock() }
+            var committed = false
+            defer { if !committed { try? ManagedReferenceStore.collectUnused(support: support, locked: true) } }
+            let recipe = try prepareReferences(recipe, support: support)
+            guard Self.isCustom(recipe.id), StoredPath.isComponent(recipe.studio) else { throw StoredJSON.Failure.invalidRecord }
+            try recipe.validateRegion()
+            items = try StoredJSON.mutate(at: fileURL, fallback: [SceneRecipe](), allowedSidecarRoots: [previews], checkpoint: checkpoint) { records in
+                guard records.allSatisfy({ Self.isCustom($0.id) && StoredPath.isComponent($0.studio) }) else {
+                    throw StoredJSON.Failure.invalidRecord
+                }
+                if let index = records.firstIndex(where: { $0.id == recipe.id }) { records[index] = recipe }
+                else { records.append(recipe) }
+                if updatePreview {
+                    return [.init(url: try previewURL(recipe.id), data: previewData)]
+                }
+                return []
+            }
+            committed = true
+            try ManagedReferenceStore.collectUnused(support: support, locked: true)
+            if updatePreview { previewStamp += 1 }
+            lastError = nil; return true
+        } catch { reload(); setLastError(L10n.errorMessage(error)); return false }
+    }
+    /// Mirror a Gallery deletion's card cleanup in memory, also while its disk cleanup is pending.
+    func forgetGenerations(ids: Set<UUID>, names: Set<String>) {
+        let detached = items.map { try? CustomRecipePreviewCleanup.detaching($0, ids: ids, names: names) }
+        if detached.contains(where: { $0 != nil }) { items = zip(items, detached).map { $1 ?? $0 } }
+    }
+    @discardableResult func remove(_ id: String) -> Bool { removeMany([id]) }
+    @discardableResult func removeMany(_ ids: [String]) -> Bool {
+        var removedReferences = Set<String>()
+        // A drag can retain a private file URL even when Generate has never loaded this card.
+        // Clear only the deleted card and assets with no remaining owner, including after
+        // the catch path recovers an already-committed sidecar transaction.
+        defer {
+            var tokens = ids.filter(Self.isCustom)
+            for id in removedReferences {
+                if let file = try? ManagedReferenceStore.url(for: id, support: fileURL.deletingLastPathComponent()),
+                   !FileManager.default.fileExists(atPath: file.path) { tokens += [id, file.lastPathComponent, file.path] }
+            }
+            GenerationPrivacy.clearPasteboards(containing: tokens)
         }
-        writePreview(cg, for: id)
+        do {
+            let operation = try AppOperationGate.shared.beginOperation(); defer { operation.finish() }
+            guard ids.allSatisfy(Self.isCustom) else { throw StoredJSON.Failure.invalidRecord }
+            let support = fileURL.deletingLastPathComponent()
+            // Migration replicas are application data too. Settle an interrupted copy
+            // before changing its inventory, exactly as Gallery deletion does.
+            let application = fileURL.standardizedFileURL == AppPaths.customRecipesIndex.standardizedFileURL
+            if application {
+                try DataMigration.recoverBeforeGenerationDeletion(source: AppPaths.legacySupport, destination: support) { stage in
+                    try MigrationValidation.prepare(stage, source: AppPaths.legacySupport, destination: support)
+                }
+            }
+            let lifecycle = application ? try DataMigration.lifecycleLease(for: support) : nil
+            defer { lifecycle?.unlock() }
+            if application { try removeRetainedCards(Set(ids), support: support) }
+            let referenceLock = try ManagedReferenceStore.lease(support: support)
+            defer { referenceLock.unlock() }
+            try AppLog.shared.removeLines(containing: ids, additionalLogFiles: [AppPaths.legacyLogFile], exactIdentities: true)
+            let deleting = Set(ids)
+            items = try StoredJSON.mutate(at: fileURL, fallback: [SceneRecipe](), allowedSidecarRoots: [previews], checkpoint: checkpoint) { records in
+                let victims = records.filter { deleting.contains($0.id) }
+                for victim in victims {
+                    removedReferences.formUnion(victim.managedReferenceIDs ?? [])
+                    removedReferences.formUnion(victim.archivedGeneration?.managedReferenceIDs ?? [])
+                }
+                records.removeAll { deleting.contains($0.id) }
+                return try victims.map { .init(url: try previewURL($0.id), data: nil) }
+            }
+            try ManagedReferenceStore.collectUnused(support: support, locked: true)
+            previewStamp += 1; lastError = nil; return true
+        } catch { reload(); setLastError(L10n.errorMessage(error)); return false }
     }
 
-    static func removePreview(for id: String) {
-        try? FileManager.default.removeItem(at: AppPaths.customRecipePreview(for: id))
-        shared.previewStamp += 1   // a removed cover must not keep serving from the decoded cache
+    /// Remove replicas first. If any replica fails, the current card remains visible so
+    /// Retry still has its identity; no separate privacy-sensitive deletion ledger is needed.
+    private func removeRetainedCards(_ ids: Set<String>, support: URL) throws {
+        let fm = FileManager.default
+        let roots = [AppPaths.legacySupport] + (try DataMigration.retainedLibraryRoots(for: support))
+        for root in roots where fm.fileExists(atPath: root.path) {
+            guard try fm.attributesOfItem(atPath: root.path)[.type] as? FileAttributeType == .typeDirectory else {
+                throw StoredJSON.Failure.invalidRecord
+            }
+            let index = try StoredPath.child("custom-recipes.json", in: root)
+            let previews = try StoredPath.child("CustomRecipePreviews", in: root)
+            let lock = try ManagedReferenceStore.lease(support: root); defer { lock.unlock() }
+            if fm.fileExists(atPath: index.path) {
+                _ = try StoredJSON.mutate(at: index, fallback: [SceneRecipe](), allowedSidecarRoots: [previews]) { records in
+                    let victims = records.filter { ids.contains($0.id) }
+                    records.removeAll { ids.contains($0.id) }
+                    return try victims.map { .init(url: try StoredPath.child($0.id + ".jpg", in: previews), data: nil) }
+                }
+            }
+            try GenerationMigrationPrivacy.removeGenerations(in: root, tokens: Array(ids), all: false)
+            try ManagedReferenceStore.collectUnused(support: root, locked: true)
+        }
     }
 
-    /// The most recent gallery render's PNG, for the editor's "Use last render" button — the
-    /// reliable way to put a render on a card without a file dialog. nil if the gallery is empty.
-    static func latestGalleryImageURL() -> URL? {
-        guard let data = try? Data(contentsOf: AppPaths.generationsIndex),
-              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
-        let newest = arr.max { (($0["createdAt"] as? Double) ?? 0) < (($1["createdAt"] as? Double) ?? 0) }
-        guard let name = newest?["imageFileName"] as? String else { return nil }
-        let u = AppPaths.images.appendingPathComponent(name)
-        return FileManager.default.fileExists(atPath: u.path) ? u : nil
-    }
-}
-
-/// Shared decode-with-salvage for the small custom-content JSON stores (recipes / presets /
-/// studios). Mirrors `TrainingStore.loadIndex` / `GenerationStore.loadFromDisk`:
-///  • a clean file decodes whole, zero extra cost;
-///  • a corrupt one is QUARANTINED under a timestamped name (the old single fixed-name
-///    "<label>.corrupt.json" backup was silently clobbered by every later corruption event);
-///  • only the newest 3 quarantines per label are kept (bounded disk, enough evidence);
-///  • every still-decodable record is SALVAGED and the clean result rewritten immediately —
-///    one malformed record can no longer wipe the user's whole store.
-enum CustomStoreJSON {
-    /// Decodes ONE array element, capturing a per-record decode failure as nil instead of
-    /// aborting the whole array (the TrainingStore `Failable<T>` pattern).
-    private struct Failable<T: Decodable>: Decodable {
-        let value: T?
-        init(from decoder: Decoder) throws { value = try? T(from: decoder) }
-    }
-
-    static func load<T: Codable>(_ type: [T].Type, from url: URL, label: String) -> [T] {
-        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return [] }
-        if let list = try? JSONDecoder().decode([T].self, from: data) { return list }
-        let stamp = Int(Date().timeIntervalSince1970)
-        let dir = url.deletingLastPathComponent()
-        let quarantine = dir.appendingPathComponent("\(label).corrupt.\(stamp).json")
-        try? FileManager.default.moveItem(at: url, to: quarantine)
-        pruneQuarantines(in: dir, label: label)
-        if let lenient = try? JSONDecoder().decode([Failable<T>].self, from: data) {
-            let salvaged = lenient.compactMap(\.value)
-            if !salvaged.isEmpty {
-                // Persist the salvage NOW — it must survive a crash before the next user-driven save.
-                if let clean = try? JSONEncoder().encode(salvaged) { try? clean.write(to: url, options: .atomic) }
-                AppLog.error("\(label).json: salvaged \(salvaged.count) of \(lenient.count) record(s) — original saved as \(quarantine.lastPathComponent)")
-                return salvaged
+    /// Archive older Gallery receipts while their external files still exist. Decode with
+    /// the original import pipeline and require their recorded hashes before retaining them.
+    private func prepareReferences(_ recipe: SceneRecipe, support: URL) throws -> SceneRecipe {
+        var result = recipe
+        var ids = recipe.managedReferenceIDs ?? recipe.archivedGeneration?.managedReferenceIDs ?? []
+        if let explicit = recipe.managedReferenceIDs, let archived = recipe.archivedGeneration?.managedReferenceIDs,
+           explicit != archived { throw StoredJSON.Failure.invalidRecord }
+        if ids.isEmpty, let archived = recipe.archivedGeneration, archived.replay?.localEdit == nil {
+            let paths = archived.referenceImagePaths ?? archived.referenceImagePath.map { [$0] } ?? []
+            let expected = archived.referenceImagePixelHashes ?? archived.replay?.referencePixelHashes ?? []
+            if !paths.isEmpty {
+                let images = try paths.map { path in
+                    let url = URL(fileURLWithPath: path)
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    guard let image = ReferenceImageLoader.load(url) else { throw CocoaError(.fileReadCorruptFile) }
+                    return image
+                }
+                ids = try ManagedReferenceStore.store(images: images, expectedHashes: expected, support: support, locked: true)
+            } else if (archived.replay?.referenceCount ?? 0) > 0 {
+                throw CocoaError(.fileReadNoSuchFile)
             }
         }
-        AppLog.error("\(label).json unreadable — kept as \(quarantine.lastPathComponent)")
-        return []
+        guard ids.count <= 4 else { throw StoredJSON.Failure.invalidRecord }
+        if let replay = recipe.archivedGeneration?.replay, replay.localEdit == nil {
+            guard replay.referenceCount == ids.count, replay.referencePixelHashes == ids else {
+                throw StoredJSON.Failure.invalidRecord
+            }
+        }
+        for id in ids { _ = try ManagedReferenceStore.load(id, support: support) }
+        if !ids.isEmpty {
+            result.managedReferenceIDs = ids
+            result.archivedGeneration?.managedReferenceIDs = ids
+            result.archivedGeneration?.referenceImagePath = nil
+            result.archivedGeneration?.referenceImagePaths = try ids.map { try ManagedReferenceStore.url(for: $0, support: support).path }
+            result.archivedGeneration?.referenceImagePixelHashes = ids
+        }
+        return result
     }
 
-    /// Keep only the newest `keep` quarantine files per label — the epoch stamp is fixed-width
-    /// until 2286, so a lexicographic name sort is newest-first.
-    private static func pruneQuarantines(in dir: URL, label: String, keep: Int = 3) {
-        let fm = FileManager.default
-        let prefix = "\(label).corrupt."
-        guard let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
-        let quarantines = entries
-            .filter { $0.lastPathComponent.hasPrefix(prefix) && $0.pathExtension == "json" }
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }
-        for old in quarantines.dropFirst(keep) { try? fm.removeItem(at: old) }
+    private func previewURL(_ id: String) throws -> URL {
+        guard Self.isCustom(id) else { throw StoredPath.Failure.invalidName }
+        return try StoredPath.child("\(id).jpg", in: previews)
+    }
+    nonisolated private static func previewData(_ image: CGImage) throws -> Data {
+        let scale = min(1.0, 320.0 / Double(max(image.width, image.height)))
+        let width = max(1, Int(Double(image.width) * scale)), height = max(1, Int(Double(image.height) * scale))
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let data = NSMutableData()
+        guard let scaled = context.makeImage(), let output = CGImageDestinationCreateWithData(data,
+            UTType.jpeg.identifier as CFString, 1, nil) else { throw CocoaError(.fileWriteUnknown) }
+        CGImageDestinationAddImage(output, scaled, [kCGImageDestinationLossyCompressionQuality: 0.72] as CFDictionary)
+        guard CGImageDestinationFinalize(output) else { throw CocoaError(.fileWriteUnknown) }
+        return data as Data
+    }
+    /// Decode only a bounded, orientation-correct thumbnail away from the main actor.
+    nonisolated static func previewData(from url: URL) async throws -> Data {
+        let decode = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            return try autoreleasepool {
+                guard UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true,
+                      let source = CGImageSourceCreateWithURL(url as CFURL,
+                        [kCGImageSourceShouldCache: false] as CFDictionary),
+                      CGImageSourceGetStatus(source) == .statusComplete,
+                      let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: 320,
+                        kCGImageSourceShouldCacheImmediately: true
+                      ] as CFDictionary),
+                      CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                try Task.checkCancellation()
+                return try previewData(image)
+            }
+        }
+        return try await withTaskCancellationHandler {
+            let data = try await decode.value
+            try Task.checkCancellation()
+            return data
+        } onCancel: { decode.cancel() }
+    }
+    private func setPreview(_ data: Data?, for id: String) throws {
+        let destination = try previewURL(id)
+        items = try StoredJSON.mutate(at: fileURL, fallback: [SceneRecipe](), allowedSidecarRoots: [previews], checkpoint: checkpoint) { _ in
+            [.init(url: destination, data: data)]
+        }
+        previewStamp += 1
+    }
+    static func removePreview(for id: String) throws { try shared.setPreview(nil, for: id) }
+
+    static func latestGalleryImageURL() -> URL? {
+        guard let data = try? Data(contentsOf: AppPaths.generationsIndex),
+              let records = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
+        let newest = records.max { (($0["createdAt"] as? Double) ?? 0) < (($1["createdAt"] as? Double) ?? 0) }
+        guard let name = newest?["imageFileName"] as? String,
+              let url = try? StoredPath.child(name, in: AppPaths.images),
+              FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url
     }
 }

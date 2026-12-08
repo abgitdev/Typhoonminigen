@@ -1,0 +1,37 @@
+--- a/Sources/Flux2Core/Utils/MLXCheckpoint.swift
++++ b/Sources/Flux2Core/Utils/MLXCheckpoint.swift
+@@ -35,6 +35,8 @@
+         fatalError("mlx_checkpoint failed with status \(status)")
+     }
+ 
++    let owner = CheckpointClosureOwner(checkpointedClosure)
++
+     // Return a Swift function that invokes the checkpointed closure
+     return { (inputs: [MLXArray]) -> [MLXArray] in
+         // Convert inputs to C vector
+@@ -43,7 +45,9 @@
+ 
+         // Call the checkpointed closure
+         var outputVec = mlx_vector_array_new()
+-        let applyStatus = mlx_closure_apply(&outputVec, checkpointedClosure, inputVec)
++        let applyStatus = withExtendedLifetime(owner) {
++            mlx_closure_apply(&outputVec, owner.closure, inputVec)
++        }
+         defer { mlx_vector_array_free(outputVec) }
+ 
+         guard applyStatus == 0 else {
+@@ -61,6 +65,14 @@
+         return [f(arrays[0])]
+     }
+     return { input in wrapped([input])[0] }
++}
++
++/// The C handle does not participate in Swift ARC. Free it when the last returned
++/// Swift closure is released; otherwise every checkpoint retains its captured model block.
++private final class CheckpointClosureOwner {
++    let closure: mlx_closure
++    init(_ closure: mlx_closure) { self.closure = closure }
++    deinit { mlx_closure_free(closure) }
+ }
+ 
+ // MARK: - Helper functions (copied from MLX internal, needed for C interop)

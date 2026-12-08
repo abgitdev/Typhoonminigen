@@ -1,0 +1,345 @@
+diff --git a/Sources/Flux2Core/LoRA/LoRAAdapter.swift b/Sources/Flux2Core/LoRA/LoRAAdapter.swift
+index bb7d322..b8ca56d 100644
+--- a/Sources/Flux2Core/LoRA/LoRAAdapter.swift
++++ b/Sources/Flux2Core/LoRA/LoRAAdapter.swift
+@@ -86,7 +86,7 @@ public class LoRAManager: @unchecked Sendable {
+             }
+         }
+ 
+-        Flux2Debug.log("[LoRA] Registered \(config.name) with \(info.numLayers) layers")
++        Flux2Debug.log("[LoRA] Registered an adapter with \(info.numLayers) layers")
+ 
+         return info
+     }
+diff --git a/Sources/Flux2Core/LoRA/LoRALoader.swift b/Sources/Flux2Core/LoRA/LoRALoader.swift
+index e7cfdd5..63b36ca 100644
+--- a/Sources/Flux2Core/LoRA/LoRALoader.swift
++++ b/Sources/Flux2Core/LoRA/LoRALoader.swift
+@@ -60,7 +60,7 @@ public class LoRALoader {
+             throw LoRALoaderError.fileNotFound(path)
+         }
+ 
+-        Flux2Debug.log("[LoRA] Loading from: \(path)")
++        Flux2Debug.log("[LoRA] Loading adapter file")
+ 
+         // Load safetensors with metadata
+         let (rawWeights, metadata) = try loadArraysAndMetadata(url: URL(fileURLWithPath: path))
+diff --git a/Sources/Flux2Core/Loading/DevTextEncoder.swift b/Sources/Flux2Core/Loading/DevTextEncoder.swift
+index c9f697f..6ce2c12 100644
+--- a/Sources/Flux2Core/Loading/DevTextEncoder.swift
++++ b/Sources/Flux2Core/Loading/DevTextEncoder.swift
+@@ -78,7 +78,7 @@ public class DevTextEncoder: @unchecked Sendable {
+             throw Flux2Error.modelNotLoaded("Dev text encoder not loaded")
+         }
+ 
+-        Flux2Debug.log("Encoding prompt: \"\(prompt.prefix(50))...\"")
++        Flux2Debug.log("Encoding prompt (\(prompt.count) characters)")
+ 
+         // Use mflux-compatible embedding extraction (layers 10, 20, 30)
+         let embeddings = try FluxTextEncoders.shared.extractMfluxEmbeddings(prompt: prompt)
+diff --git a/Sources/Flux2Core/Loading/KleinTextEncoder.swift b/Sources/Flux2Core/Loading/KleinTextEncoder.swift
+index f4f8bf1..2a2b5f3 100644
+--- a/Sources/Flux2Core/Loading/KleinTextEncoder.swift
++++ b/Sources/Flux2Core/Loading/KleinTextEncoder.swift
+@@ -120,7 +120,7 @@ public class KleinTextEncoder: @unchecked Sendable {
+             throw Flux2Error.modelNotLoaded("Klein text encoder not loaded")
+         }
+ 
+-        Flux2Debug.log("Upsampling prompt: \"\(prompt.prefix(50))...\"")
++        Flux2Debug.log("Upsampling prompt (\(prompt.count) characters)")
+ 
+         // Build messages with Klein T2I upsampling system message
+         let messages = KleinConfig.buildMessages(prompt: prompt, mode: .upsamplingT2I)
+@@ -133,7 +133,7 @@ public class KleinTextEncoder: @unchecked Sendable {
+         )
+ 
+         let enhanced = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+-        Flux2Debug.log("Enhanced prompt: \"\(enhanced.prefix(100))...\"")
++        Flux2Debug.log("Enhanced prompt (\(enhanced.count) characters)")
+ 
+         return enhanced
+     }
+@@ -176,7 +176,7 @@ public class KleinTextEncoder: @unchecked Sendable {
+             finalPrompt = prompt
+         }
+ 
+-        Flux2Debug.log("Encoding prompt: \"\(finalPrompt.prefix(50))...\"")
++        Flux2Debug.log("Encoding prompt (\(finalPrompt.count) characters)")
+ 
+         // Use the Klein embedding extraction
+         let embeddings = try FluxTextEncoders.shared.extractKleinEmbeddings(
+diff --git a/Sources/Flux2Core/Loading/MistralEncoder.swift b/Sources/Flux2Core/Loading/MistralEncoder.swift
+index 588212e..9dfa33c 100644
+--- a/Sources/Flux2Core/Loading/MistralEncoder.swift
++++ b/Sources/Flux2Core/Loading/MistralEncoder.swift
+@@ -73,7 +73,7 @@ public class Flux2TextEncoder: @unchecked Sendable {
+             throw Flux2Error.modelNotLoaded("Text encoder not loaded")
+         }
+ 
+-        Flux2Debug.log("Upsampling prompt: \"\(prompt.prefix(50))...\"")
++        Flux2Debug.log("Upsampling prompt (\(prompt.count) characters)")
+ 
+         // Build messages with FLUX T2I upsampling system message
+         let messages = FluxConfig.buildMessages(prompt: prompt, mode: .upsamplingT2I)
+@@ -86,7 +86,7 @@ public class Flux2TextEncoder: @unchecked Sendable {
+         )
+ 
+         let enhanced = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+-        Flux2Debug.log("Enhanced prompt: \"\(enhanced.prefix(100))...\"")
++        Flux2Debug.log("Enhanced prompt (\(enhanced.count) characters)")
+ 
+         return enhanced
+     }
+@@ -255,7 +255,7 @@ public class Flux2TextEncoder: @unchecked Sendable {
+         // STEP 1: I2I Upsampling - VLM analyzes each image
+         for (index, path) in paths.enumerated() {
+             let imageNumber = index + 1
+-            Flux2Debug.log("Interpreting image \(imageNumber)/\(paths.count): \(path)")
++            Flux2Debug.log("Interpreting image \(imageNumber)/\(paths.count)")
+ 
+             // I2I upsampling: VLM analyzes the image with the user's context
+             let i2iResult = try FluxTextEncoders.shared.analyzeImage(
+@@ -420,7 +420,7 @@ public class Flux2TextEncoder: @unchecked Sendable {
+             finalPrompt = prompt
+         }
+ 
+-        Flux2Debug.log("Encoding prompt: \"\(finalPrompt.prefix(50))...\"")
++        Flux2Debug.log("Encoding prompt (\(finalPrompt.count) characters)")
+ 
+         // Use the FLUX-compatible embedding extraction
+         let embeddings = try FluxTextEncoders.shared.extractFluxEmbeddings(
+diff --git a/Sources/Flux2Core/Loading/WeightLoader.swift b/Sources/Flux2Core/Loading/WeightLoader.swift
+index 31ef9cb..b62180a 100644
+--- a/Sources/Flux2Core/Loading/WeightLoader.swift
++++ b/Sources/Flux2Core/Loading/WeightLoader.swift
+@@ -20,7 +20,7 @@ public class Flux2WeightLoader {
+             throw Flux2WeightLoaderError.noWeightsFound(modelPath)
+         }
+ 
+-        Flux2Debug.log("Found \(safetensorFiles.count) safetensor files in \(modelPath)")
++        Flux2Debug.log("Found \(safetensorFiles.count) safetensor files")
+ 
+         var allWeights: [String: MLXArray] = [:]
+ 
+@@ -36,7 +36,7 @@ public class Flux2WeightLoader {
+                 }
+                 let weights = try loadArrays(url: source)
+                 for (key, value) in weights { allWeights[key] = value }
+-                Flux2Debug.log("Loaded \(weights.count) lazy tensors from \(filename)")
++                Flux2Debug.log("Loaded \(weights.count) lazy tensors from one file")
+             } else {
+                 let weights = try loadArrays(url: URL(fileURLWithPath: filePath), stream: .cpu)
+ 
+@@ -47,7 +47,7 @@ public class Flux2WeightLoader {
+                     eval(value)
+                     allWeights[key] = value
+                 }
+-                Flux2Debug.log("Loaded \(weights.count) tensors from \(filename)")
++                Flux2Debug.log("Loaded \(weights.count) tensors from one file")
+             }
+ 
+         }
+diff --git a/Sources/Flux2Core/Training/Data/CaptionParser.swift b/Sources/Flux2Core/Training/Data/CaptionParser.swift
+index 6c6c096..aee44ec 100644
+--- a/Sources/Flux2Core/Training/Data/CaptionParser.swift
++++ b/Sources/Flux2Core/Training/Data/CaptionParser.swift
+@@ -127,7 +127,7 @@ public struct CaptionParser: Sendable {
+             let captionFile = file.deletingPathExtension().appendingPathExtension("txt")
+             
+             guard fileManager.fileExists(atPath: captionFile.path) else {
+-                Flux2Debug.log("[CaptionParser] Warning: No caption for \(file.lastPathComponent)")
++                Flux2Debug.log("[CaptionParser] Warning: An image has no caption")
+                 continue
+             }
+             
+@@ -157,7 +157,7 @@ public struct CaptionParser: Sendable {
+                 let parsed = try parseJSONLine(line)
+                 results.append((parsed.filename, parsed.caption))
+             } catch {
+-                Flux2Debug.log("[CaptionParser] Warning: Failed to parse line \(index + 1): \(error)")
++                Flux2Debug.log("[CaptionParser] Warning: Failed to parse line \(index + 1) (\(type(of: error)))")
+             }
+         }
+         
+diff --git a/Sources/Flux2Core/Training/Data/LatentCache.swift b/Sources/Flux2Core/Training/Data/LatentCache.swift
+index 1f9da81..22494df 100644
+--- a/Sources/Flux2Core/Training/Data/LatentCache.swift
++++ b/Sources/Flux2Core/Training/Data/LatentCache.swift
+@@ -384,7 +384,7 @@ public final class LatentCache: @unchecked Sendable {
+ 
+         // Build index of control images by base filename
+         guard let controlFiles = try? fm.contentsOfDirectory(at: controlPath, includingPropertiesForKeys: nil) else {
+-            Flux2Debug.log("[LatentCache] No files found in control path: \(controlPath.path)")
++            Flux2Debug.log("[LatentCache] No files found in the control folder")
+             return [:]
+         }
+ 
+@@ -397,7 +397,7 @@ public final class LatentCache: @unchecked Sendable {
+             }
+         }
+ 
+-        Flux2Debug.log("[LatentCache] Found \(controlImagesByName.count) control images in \(controlPath.path)")
++        Flux2Debug.log("[LatentCache] Found \(controlImagesByName.count) control images")
+ 
+         // Match with target dataset and encode
+         var controlLatents: [String: MLXArray] = [:]
+@@ -428,7 +428,7 @@ public final class LatentCache: @unchecked Sendable {
+             // Load and resize control image to match target dimensions
+             guard let imageSource = CGImageSourceCreateWithURL(controlImageURL as CFURL, nil),
+                   let cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
+-                Flux2Debug.log("[LatentCache] Failed to load control image: \(controlImageURL.lastPathComponent)")
++                Flux2Debug.log("[LatentCache] Failed to load a control image")
+                 continue
+             }
+ 
+diff --git a/Sources/Flux2Core/Training/Data/TrainingDataset.swift b/Sources/Flux2Core/Training/Data/TrainingDataset.swift
+index 3213911..d6f487d 100644
+--- a/Sources/Flux2Core/Training/Data/TrainingDataset.swift
++++ b/Sources/Flux2Core/Training/Data/TrainingDataset.swift
+@@ -122,7 +122,7 @@ public final class TrainingDataset: @unchecked Sendable {
+ 
+             // Get image dimensions without fully loading the image
+             guard let dimensions = getImageDimensions(at: imagePath) else {
+-                Flux2Debug.log("[TrainingDataset] Warning: Could not get dimensions for \(sample.filename)")
++                Flux2Debug.log("[TrainingDataset] Warning: Could not get dimensions for a sample")
+                 // Fallback to square bucket
+                 bucketManager?.assignSample(
+                     filename: sample.filename,
+diff --git a/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift b/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
+index fa9007c..ae4b538 100644
+--- a/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
++++ b/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
+@@ -2191,7 +2191,7 @@ public final class SimpleLoRATrainer {
+         do {
+             try svg.write(to: svgPath, atomically: true, encoding: .utf8)
+         } catch {
+-            Flux2Debug.log("[LearningCurve] Failed to write SVG: \(error)")
++            Flux2Debug.log("[LearningCurve] Failed to write SVG (\(type(of: error)))")
+         }
+     }
+ 
+diff --git a/Sources/Flux2Core/Utils/Flux2Debug.swift b/Sources/Flux2Core/Utils/Flux2Debug.swift
+index 5224d09..7f60ad3 100644
+--- a/Sources/Flux2Core/Utils/Flux2Debug.swift
++++ b/Sources/Flux2Core/Utils/Flux2Debug.swift
+@@ -5,8 +5,9 @@ import Foundation
+ 
+ /// Debug utilities for Flux.2
+ public enum Flux2Debug {
+-    /// Enable/disable debug logging
+-    nonisolated(unsafe) public static var enabled: Bool = true
++    /// Enable/disable debug logging. Off by default: library code must stay silent on
++    /// stdout unless the host explicitly opts in. Log lines never carry user text or paths.
++    nonisolated(unsafe) public static var enabled: Bool = false
+ 
+     /// Log level
+     public enum Level: Int, Comparable, Sendable {
+diff --git a/Sources/FluxTextEncoders/Embeddings/EmbeddingExtractor.swift b/Sources/FluxTextEncoders/Embeddings/EmbeddingExtractor.swift
+index 7821129..7890c67 100644
+--- a/Sources/FluxTextEncoders/Embeddings/EmbeddingExtractor.swift
++++ b/Sources/FluxTextEncoders/Embeddings/EmbeddingExtractor.swift
+@@ -402,7 +402,7 @@ extension EmbeddingExtractor {
+             try json.write(to: URL(fileURLWithPath: path))
+         }
+ 
+-        FluxDebug.log("Exported embeddings to \(path) (shape: \(embeddings.shape))")
++        FluxDebug.log("Exported embeddings (shape: \(embeddings.shape))")
+     }
+ }
+ 
+diff --git a/Sources/FluxTextEncoders/FluxTextEncoders.swift b/Sources/FluxTextEncoders/FluxTextEncoders.swift
+index 186e369..c61e788 100644
+--- a/Sources/FluxTextEncoders/FluxTextEncoders.swift
++++ b/Sources/FluxTextEncoders/FluxTextEncoders.swift
+@@ -105,7 +105,7 @@ public final class FluxTextEncoders: @unchecked Sendable {
+     /// Load model from local path
+     @MainActor
+     public func loadModel(from path: String) throws {
+-        FluxDebug.log("Loading model from \(path)")
++        FluxDebug.log("Loading model")
+ 
+         // Load tokenizer
+         tokenizer = TekkenTokenizer(modelPath: path)
+@@ -1223,7 +1223,7 @@ public final class FluxTextEncoders: @unchecked Sendable {
+     /// - Parameter modelPath: Path to model directory containing tekken.json
+     public func loadTokenizerOnly(from modelPath: String) {
+         tokenizer = TekkenTokenizer(modelPath: modelPath)
+-        FluxDebug.log("Tokenizer loaded from \(modelPath)")
++        FluxDebug.log("Tokenizer loaded")
+     }
+ 
+     // MARK: - Tokenization
+diff --git a/Sources/FluxTextEncoders/Loading/TextEncoderWeightLoader.swift b/Sources/FluxTextEncoders/Loading/TextEncoderWeightLoader.swift
+index 4aa29c8..2d49b22 100644
+--- a/Sources/FluxTextEncoders/Loading/TextEncoderWeightLoader.swift
++++ b/Sources/FluxTextEncoders/Loading/TextEncoderWeightLoader.swift
+@@ -30,7 +30,7 @@ public class TextEncoderWeightLoader {
+             for (key, value) in weights {
+                 allWeights[key] = value
+             }
+-            FluxDebug.log("Loaded \(weights.count) tensors from \(filename)")
++            FluxDebug.log("Loaded \(weights.count) tensors from one file")
+         }
+ 
+         return allWeights
+diff --git a/Sources/FluxTextEncoders/Tokenizer/TekkenTokenizer.swift b/Sources/FluxTextEncoders/Tokenizer/TekkenTokenizer.swift
+index 71bd2a2..418198f 100644
+--- a/Sources/FluxTextEncoders/Tokenizer/TekkenTokenizer.swift
++++ b/Sources/FluxTextEncoders/Tokenizer/TekkenTokenizer.swift
+@@ -123,7 +123,7 @@ public class TekkenTokenizer {
+         let tekkenPath = "\(modelPath)/tekken.json"
+ 
+         guard let jsonData = try? Data(contentsOf: URL(fileURLWithPath: tekkenPath)) else {
+-            FluxDebug.log("Cannot load \(tekkenPath), trying HuggingFace tokenizer format...")
++            FluxDebug.log("Cannot load tekken.json, trying HuggingFace tokenizer format...")
+             loadHuggingFaceTokenizer(modelPath: modelPath)
+             return
+         }
+@@ -182,7 +182,7 @@ public class TekkenTokenizer {
+             FluxDebug.log("Loaded tokenizer with \(mergeableRanks.count) tokens, numSpecialTokens=\(numSpecialTokens)")
+ 
+         } catch {
+-            FluxDebug.error("Error parsing Tekken JSON: \(error)")
++            FluxDebug.error("Error parsing Tekken JSON (\(type(of: error)))")
+             loadDefaultTokenizer()
+         }
+     }
+@@ -253,7 +253,7 @@ public class TekkenTokenizer {
+             FluxDebug.log("Loaded HuggingFace tokenizer successfully")
+         } else {
+             if let error = result.error {
+-                FluxDebug.error("Failed to load HuggingFace tokenizer: \(error)")
++                FluxDebug.error("Failed to load HuggingFace tokenizer (\(type(of: error)))")
+             }
+             FluxDebug.log("Falling back to default tokenizer")
+             loadDefaultTokenizer()
+@@ -474,7 +474,7 @@ public class TekkenTokenizer {
+                 // Decode and return
+                 return tokenizer.decode(tokens: tokens)
+             } catch {
+-                FluxDebug.log("HF chat template failed: \(error), using manual format")
++                FluxDebug.log("HF chat template failed (\(type(of: error))), using manual format")
+             }
+         }
+ 
+@@ -509,7 +509,7 @@ public class TekkenTokenizer {
+             do {
+                 return try tokenizer.applyChatTemplate(messages: messages)
+             } catch {
+-                FluxDebug.log("HF chat template failed: \(error), using manual format")
++                FluxDebug.log("HF chat template failed (\(type(of: error))), using manual format")
+             }
+         }
+ 
+diff --git a/Sources/FluxTextEncoders/Utils/FluxDebug.swift b/Sources/FluxTextEncoders/Utils/FluxDebug.swift
+index 8563a38..3771375 100644
+--- a/Sources/FluxTextEncoders/Utils/FluxDebug.swift
++++ b/Sources/FluxTextEncoders/Utils/FluxDebug.swift
+@@ -15,6 +15,7 @@ public enum FluxDebug {
+     }
+ 
+     public static func error(_ message: String, file: String = #file, line: Int = #line) {
++        guard isEnabled else { return }
+         let filename = URL(fileURLWithPath: file).lastPathComponent
+         print("[ERROR][\(filename):\(line)] \(message)")
+     }

@@ -1,0 +1,40 @@
+diff --git a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+index 72cd3e8..3469452 100644
+--- a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
++++ b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+@@ -804,8 +804,10 @@ public class Flux2Pipeline: @unchecked Sendable {
+         onCheckpoint: Flux2CheckpointCallback?
+     ) async throws -> Flux2GenerationResult {
+         let checkRegion: @Sendable () throws -> Void = {
+-            guard regionConfiguration != nil else { return }
++            // All generation modes must cooperate with application shutdown.
++            // Check only between settled GPU operations, never free a live graph.
+             try Task.checkCancellation()
++            guard regionConfiguration != nil else { return }
+             try regionExecutionCheckpoint?()
+         }
+         let previousMemoryProfile = memoryProfile
+@@ -1253,6 +1255,7 @@ public class Flux2Pipeline: @unchecked Sendable {
+ 
+                 // Steps 1+: Cached denoising (no reference tokens in input)
+                 for stepIdx in 1..<(scheduler.sigmas.count - 1) {
++                    try Task.checkCancellation()
+                     let stepStart = Date()
+                     let sigma = scheduler.sigmas[stepIdx]
+                     let t = MLXArray([sigma])
+@@ -1316,6 +1319,7 @@ public class Flux2Pipeline: @unchecked Sendable {
+             // === STANDARD I2I DENOISING PATH ===
+ 
+             for stepIdx in 0..<(scheduler.sigmas.count - 1) {
++                try Task.checkCancellation()
+                 let stepStart = Date()
+ 
+                 let sigma = scheduler.sigmas[stepIdx]
+@@ -1491,6 +1495,7 @@ public class Flux2Pipeline: @unchecked Sendable {
+ 
+         // Denoising loop - use sigmas (in [0, 1] range) for transformer
+         for stepIdx in 0..<(scheduler.sigmas.count - 1) {
++            try Task.checkCancellation()
+             let stepStart = Date()
+ 
+             let sigma = scheduler.sigmas[stepIdx]

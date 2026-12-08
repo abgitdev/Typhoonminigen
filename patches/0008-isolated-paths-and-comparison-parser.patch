@@ -1,0 +1,152 @@
+diff --git a/Sources/FluxTextEncoders/ComparisonResponseParser.swift b/Sources/FluxTextEncoders/ComparisonResponseParser.swift
+new file mode 100644
+index 0000000..bc02a20
+--- /dev/null
++++ b/Sources/FluxTextEncoders/ComparisonResponseParser.swift
+@@ -0,0 +1,39 @@
++import Foundation
++
++/// Parses untrusted model output without allocating tensors. Unknown scores remain -1.
++public enum ComparisonResponseParser {
++    public struct Scores: Sendable {
++        public let scene: Int
++        public let style: Int
++        public let sceneReason: String
++        public let styleReason: String
++    }
++    private struct Response: Decodable {
++        let scene_score: Int?
++        let style_score: Int?
++        let scene_reason: String?
++        let style_reason: String?
++    }
++    public static func parse(_ text: String) -> Scores {
++        let unknown = Scores(scene: -1, style: -1, sceneReason: "", styleReason: "")
++        guard text.utf8.count <= 65_536 else { return unknown }
++        func valid(_ score: Int?) -> Int { score.flatMap { (0...10).contains($0) ? $0 : nil } ?? -1 }
++        if text.contains("{") || text.contains("}") {
++            guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start <= end,
++                  let data = String(text[start...end]).data(using: .utf8),
++                  let response = try? JSONDecoder().decode(Response.self, from: data) else { return unknown }
++            return Scores(scene: valid(response.scene_score), style: valid(response.style_score),
++                          sceneReason: response.scene_reason ?? "", styleReason: response.style_reason ?? "")
++        }
++        // Accept the documented prose fallback, including markdown, but never turn -1 into 1
++        // or a fractional/out-of-range score into a valid integer.
++        func score(_ keyword: String) -> Int {
++            let pattern = "\\b" + keyword + "(?:_score)?[^0-9+\\-\\r\\n]{0,64}([+-]?[0-9]+(?:\\.[0-9]+)?)[ \\t]*/[ \\t]*10\\b"
++            guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
++                  let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
++                  let range = Range(match.range(at: 1), in: text) else { return -1 }
++            return valid(Int(text[range]))
++        }
++        return Scores(scene: score("scene"), style: score("style"), sceneReason: "", styleReason: "")
++    }
++}
+diff --git a/Sources/FluxTextEncoders/FluxTextEncoders.swift b/Sources/FluxTextEncoders/FluxTextEncoders.swift
+index 1b59c42..ad4a1d5 100644
+--- a/Sources/FluxTextEncoders/FluxTextEncoders.swift
++++ b/Sources/FluxTextEncoders/FluxTextEncoders.swift
+@@ -629,77 +629,9 @@ public final class FluxTextEncoders: @unchecked Sendable {
+ 
+     /// Parse comparison result from VLM output (JSON or regex fallback)
+     private func parseComparisonResult(_ text: String) -> FluxImageComparison {
+-        // Try JSON extraction first
+-        if let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}") {
+-            let jsonStr = String(text[start...end])
+-
+-            struct ComparisonJSON: Decodable {
+-                let scene_score: Int?
+-                let style_score: Int?
+-                let scene_reason: String?
+-                let style_reason: String?
+-            }
+-
+-            if let data = jsonStr.data(using: .utf8),
+-               let parsed = try? JSONDecoder().decode(ComparisonJSON.self, from: data),
+-               parsed.scene_score != nil {
+-                return FluxImageComparison(
+-                    sceneScore: parsed.scene_score ?? -1,
+-                    styleScore: parsed.style_score ?? -1,
+-                    sceneReason: parsed.scene_reason ?? "",
+-                    styleReason: parsed.style_reason ?? "",
+-                    rawResponse: text
+-                )
+-            }
+-        }
+-
+-        // Regex fallback: look for "scene.*N/10" and "style.*N/10" patterns
+-        let sceneScore = extractScore(from: text, keyword: "scene")
+-        let styleScore = extractScore(from: text, keyword: "style")
+-
+-        return FluxImageComparison(
+-            sceneScore: sceneScore,
+-            styleScore: styleScore,
+-            sceneReason: extractReason(from: text, keyword: "scene"),
+-            styleReason: extractReason(from: text, keyword: "style"),
+-            rawResponse: text
+-        )
+-    }
+-
+-    private func extractScore(from text: String, keyword: String) -> Int {
+-        // Match patterns like "Scene: 7/10" or "scene_score: 7" or "Scene:** 7"
+-        let patterns = [
+-            "\(keyword)[^0-9]*?(\\d+)/10",
+-            "\(keyword)_score[^0-9]*?(\\d+)",
+-            "\(keyword)[^0-9]*?(\\d+)\\s*/\\s*10"
+-        ]
+-        let lower = text.lowercased()
+-        for pattern in patterns {
+-            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+-               let match = regex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+-               match.numberOfRanges > 1,
+-               let range = Range(match.range(at: 1), in: lower) {
+-                return Int(lower[range]) ?? -1
+-            }
+-        }
+-        return -1
+-    }
+-
+-    private func extractReason(from text: String, keyword: String) -> String {
+-        // Find text after "scene_reason" or "Scene:" and extract the explanation
+-        let patterns = [
+-            "\(keyword)_reason[\":\\s]+(.*?)[\",}]",
+-            "\(keyword).*?/10[^.]*\\.\\s*(.*?)(?:\\n|$)"
+-        ]
+-        for pattern in patterns {
+-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]),
+-               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+-               match.numberOfRanges > 1,
+-               let range = Range(match.range(at: 1), in: text) {
+-                return String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+-            }
+-        }
+-        return ""
++        let scores = ComparisonResponseParser.parse(text)
++        return FluxImageComparison(sceneScore: scores.scene, styleScore: scores.style,
++            sceneReason: scores.sceneReason, styleReason: scores.styleReason, rawResponse: text)
+     }
+ 
+     // MARK: - Generation
+diff --git a/Sources/FluxTextEncoders/Loading/TextEncoderModelDownloader.swift b/Sources/FluxTextEncoders/Loading/TextEncoderModelDownloader.swift
+index 781b73d..4bd0bfd 100644
+--- a/Sources/FluxTextEncoders/Loading/TextEncoderModelDownloader.swift
++++ b/Sources/FluxTextEncoders/Loading/TextEncoderModelDownloader.swift
+@@ -21,6 +21,8 @@ public class TextEncoderModelDownloader {
+     /// Custom override for model storage directory.
+     /// Set this before any download/check call to redirect model storage.
+     nonisolated(unsafe) public static var customModelsDirectory: URL?
++    /// Callers with an explicit isolated context can forbid every legacy home-cache probe.
++    nonisolated(unsafe) public static var allowLegacyCacheLookup = true
+ 
+     /// Hub API instance — recreated if custom directory is set
+     nonisolated(unsafe) private static var hubApi: HubApi = makeHubApi()
+@@ -78,6 +80,8 @@ public class TextEncoderModelDownloader {
+             return newPath
+         }
+ 
++        guard allowLegacyCacheLookup else { return nil }
++
+         // Check legacy location: ~/.cache/huggingface/hub/models--{org}--{repo}/snapshots/...
+         let homeDir = FileManager.default.homeDirectoryForCurrentUser
+         let hubCache = homeDir

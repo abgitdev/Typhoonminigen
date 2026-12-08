@@ -1,0 +1,93 @@
+diff --git a/Sources/Flux2Core/Training/Model/LoRALinear.swift b/Sources/Flux2Core/Training/Model/LoRALinear.swift
+--- a/Sources/Flux2Core/Training/Model/LoRALinear.swift
++++ b/Sources/Flux2Core/Training/Model/LoRALinear.swift
+@@ -32,6 +32,19 @@
+ 
+     /// Original scale factor for restoration after DOP pass
+     public let originalLoraScale: Float
++
++    // DOP temporarily disables an adapter; its current scale may differ from alpha/rank.
++    private var scaleBeforeDOP: Float?
++
++    fileprivate func disableForDOP() {
++        if scaleBeforeDOP == nil { scaleBeforeDOP = loraScale }
++        loraScale = 0
++    }
++
++    fileprivate func restoreAfterDOP() {
++        loraScale = scaleBeforeDOP ?? originalLoraScale
++        scaleBeforeDOP = nil
++    }
+ 
+     /// Create a LoRAInjectedLinear from an existing Linear layer
+     /// - Parameters:
+@@ -363,50 +376,28 @@
+         Flux2Debug.log("[Transformer] Unfroze LoRA parameters (loraA, loraB)")
+     }
+ 
+-    /// Set all LoRA scales to a specific value (used for DOP - Differential Output Preservation)
+-    /// - Parameter scale: The scale to set (0.0 to disable LoRA, or restore to original)
++    /// Enumerate the actual injected training adapters, including FFN projections.
++    /// Keep scale operations on one list so new injection targets cannot leak into DOP's teacher.
++    private var injectedLoRALinears: [LoRAInjectedLinear] {
++        modules().compactMap { $0 as? LoRAInjectedLinear }
++    }
++
++    /// Set every injected training adapter to a specific scale.
++    /// Use disableLoRA()/restoreLoRAScales() for a temporary DOP pass.
+     public func setAllLoRAScales(_ scale: Float) {
+-        // Double-stream blocks
+-        for block in transformerBlocks {
+-            if let lora = block.attn.toQ as? LoRAInjectedLinear { lora.loraScale = scale }
+-            if let lora = block.attn.toK as? LoRAInjectedLinear { lora.loraScale = scale }
+-            if let lora = block.attn.toV as? LoRAInjectedLinear { lora.loraScale = scale }
+-            if let lora = block.attn.toOut as? LoRAInjectedLinear { lora.loraScale = scale }
+-            if let lora = block.attn.addQProj as? LoRAInjectedLinear { lora.loraScale = scale }
+-            if let lora = block.attn.addKProj as? LoRAInjectedLinear { lora.loraScale = scale }
+-            if let lora = block.attn.addVProj as? LoRAInjectedLinear { lora.loraScale = scale }
+-            if let lora = block.attn.toAddOut as? LoRAInjectedLinear { lora.loraScale = scale }
+-        }
+-        // Single-stream blocks
+-        for block in singleTransformerBlocks {
+-            if let lora = block.attn.toQkvMlp as? LoRAInjectedLinear { lora.loraScale = scale }
+-            if let lora = block.attn.toOut as? LoRAInjectedLinear { lora.loraScale = scale }
+-        }
+-    }
+-
+-    /// Disable LoRA for DOP preservation pass (sets all scales to 0)
++        for lora in injectedLoRALinears { lora.loraScale = scale }
++    }
++
++    /// Disable every training adapter for DOP, preserving each current scale.
++    /// Repeated disables before restoration retain the first saved scale.
+     public func disableLoRA() {
+-        setAllLoRAScales(0.0)
+-    }
+-
+-    /// Restore LoRA to original scales after DOP preservation pass
++        for lora in injectedLoRALinears { lora.disableForDOP() }
++    }
++
++    /// Restore the individual scales saved by disableLoRA(), or the original injection scales
++    /// when there is no pending DOP pass (the existing standalone restore contract).
+     public func restoreLoRAScales() {
+-        // Double-stream blocks
+-        for block in transformerBlocks {
+-            if let lora = block.attn.toQ as? LoRAInjectedLinear { lora.loraScale = lora.originalLoraScale }
+-            if let lora = block.attn.toK as? LoRAInjectedLinear { lora.loraScale = lora.originalLoraScale }
+-            if let lora = block.attn.toV as? LoRAInjectedLinear { lora.loraScale = lora.originalLoraScale }
+-            if let lora = block.attn.toOut as? LoRAInjectedLinear { lora.loraScale = lora.originalLoraScale }
+-            if let lora = block.attn.addQProj as? LoRAInjectedLinear { lora.loraScale = lora.originalLoraScale }
+-            if let lora = block.attn.addKProj as? LoRAInjectedLinear { lora.loraScale = lora.originalLoraScale }
+-            if let lora = block.attn.addVProj as? LoRAInjectedLinear { lora.loraScale = lora.originalLoraScale }
+-            if let lora = block.attn.toAddOut as? LoRAInjectedLinear { lora.loraScale = lora.originalLoraScale }
+-        }
+-        // Single-stream blocks
+-        for block in singleTransformerBlocks {
+-            if let lora = block.attn.toQkvMlp as? LoRAInjectedLinear { lora.loraScale = lora.originalLoraScale }
+-            if let lora = block.attn.toOut as? LoRAInjectedLinear { lora.loraScale = lora.originalLoraScale }
+-        }
++        for lora in injectedLoRALinears { lora.restoreAfterDOP() }
+     }
+ }
+ 

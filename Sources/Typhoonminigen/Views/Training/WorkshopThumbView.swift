@@ -42,7 +42,7 @@ struct WorkshopThumbView: View {
             .onTapGesture(perform: onOpen)
             .onHover { hover = $0 }
             .task(id: url) { image = await WorkshopDatasetService.thumbnail(at: url) }
-            .help(captioned ? ref.caption : "No caption yet — click to write one, or use Auto-caption")
+            .help(captioned ? ref.caption : L10n.tr("No caption yet — click to write one, or use Auto-caption"))
     }
 
     private var referenceBadge: some View {
@@ -52,7 +52,7 @@ struct WorkshopThumbView: View {
             .padding(4)
             .background(Color.fxAccent, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .padding(5)
-            .help("Reference image (used to evaluate trainings)")
+            .help(L10n.tr("Reference image (used to evaluate trainings)"))
     }
 
     private var captionDot: some View {
@@ -66,7 +66,7 @@ struct WorkshopThumbView: View {
             }
         }
         .padding(.vertical, 3).padding(.horizontal, 5)
-        .background(Color.black.opacity(0.45), in: Capsule())
+        .background(Color.fxPanel.opacity(0.96), in: Capsule())
         .padding(5)
     }
 
@@ -89,6 +89,6 @@ struct WorkshopThumbView: View {
         }
         .buttonStyle(.plain)
         .padding(5)
-        .help("Remove this image from the workshop")
+        .help(L10n.tr("Remove this image from the workshop"))
     }
 }

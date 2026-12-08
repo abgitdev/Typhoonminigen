@@ -1,0 +1,128 @@
+diff --git a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+--- a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
++++ b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+@@ -1042,12 +1042,25 @@
+             eval(patchifiedLatents)
+             Flux2Debug.log("Generated output noise latents: \(patchifiedLatents.shape)")
+ 
+-            // Encode ALL reference images
+-            let (referenceLatents, referencePositionIds) = try encodeReferenceImages(
+-                images,
+-                height: validHeight,
+-                width: validWidth
+-            )
++            let referenceLatents: MLXArray
++            let referencePositionIds: MLXArray
++            if editMask != nil {
++                // Klein inpaint conditions on the SAME source encoding that is
++                // restored between steps. Separate native-size reference tokens
++                // would describe a different spatial grid from the edited output.
++                let source = preprocessImageForVAE(images[0], targetHeight: validHeight, targetWidth: validWidth)
++                let encoded = vae!.encode(source, samplePosterior: false)
++                let normalized = LatentUtils.normalizeLatentsWithBatchNorm(
++                    LatentUtils.packLatentsToPatchified(encoded),
++                    runningMean: vae!.batchNormRunningMean, runningVar: vae!.batchNormRunningVar)
++                referenceLatents = LatentUtils.packPatchifiedToSequence(normalized)
++                referencePositionIds = LatentUtils.generateSingleReferenceImagePositionIDs(
++                    latentHeight: validHeight / 16, latentWidth: validWidth / 16, imageIndex: 0)
++            } else {
++                // Ordinary I2I retains its independent reference resolution policy.
++                (referenceLatents, referencePositionIds) = try encodeReferenceImages(
++                    images, height: validHeight, width: validWidth)
++            }
+             eval(referenceLatents)
+             Flux2Debug.log("Encoded \(images.count) reference images: latents \(referenceLatents.shape), posIds \(referencePositionIds.shape)")
+ 
+@@ -1063,20 +1076,9 @@
+             var editSource: MLXArray?
+             var editWeights: MLXArray?
+             if let editMask {
+-                // At an unchanged reference size these are already the deterministic,
+-                // normalized source tokens. Avoid a second VAE pass and its workspace.
+-                if images[0].width == validWidth, images[0].height == validHeight,
+-                   validWidth.isMultiple(of: 32), validHeight.isMultiple(of: 32),
+-                   validWidth * validHeight <= 1024 * 1024 {
+-                    editSource = referenceLatents
+-                } else {
+-                    let source = preprocessImageForVAE(images[0], targetHeight: validHeight, targetWidth: validWidth)
+-                    let encoded = vae!.encode(source, samplePosterior: false)
+-                    let normalized = LatentUtils.normalizeLatentsWithBatchNorm(
+-                        LatentUtils.packLatentsToPatchified(encoded),
+-                        runningMean: vae!.batchNormRunningMean, runningVar: vae!.batchNormRunningVar)
+-                    editSource = LatentUtils.packPatchifiedToSequence(normalized)
+-                }
++                // Reuse the deterministic output-sized encoding, as in Klein's
++                // prepare_latents -> prepare_image_latents reference path.
++                editSource = referenceLatents
+                 editWeights = try Flux2Inpaint.maskWeights(editMask, width: validWidth / 16, height: validHeight / 16)
+                 eval(editSource!, editWeights!)
+                 MemoryConfig.clearCache()
+diff --git a/Sources/Flux2Core/Pipeline/Flux2Inpaint.swift b/Sources/Flux2Core/Pipeline/Flux2Inpaint.swift
+--- a/Sources/Flux2Core/Pipeline/Flux2Inpaint.swift
++++ b/Sources/Flux2Core/Pipeline/Flux2Inpaint.swift
+@@ -11,27 +11,53 @@
+         return mask * sample + (1 - mask) * background
+     }
+ 
+-    /// Half-pixel bilinear sampling, row-major [1, H*W, 1], broadcast across channels.
+-    /// Grayscale 255 edits; 0 keeps the source. No image-coordinate vertical flip.
++    /// Match Klein inpaint's binary mask processor BEFORE bilinear latent resizing.
++    /// Soft UI/final-composite coverage is not a fractional denoising strength:
++    /// otherwise the original object is repeatedly mixed back into its replacement.
++    /// Half-pixel sampling returns [1, H*W, 1], broadcast across channels.
+     public static func maskWeights(_ mask: CGImage, width: Int, height: Int) throws -> MLXArray {
+         guard width > 0, height > 0, width <= 256, height <= 256,
+-              mask.bitsPerPixel == 8, mask.colorSpace?.model == .monochrome,
+-              let data = mask.dataProvider?.data, let bytes = CFDataGetBytePtr(data),
+-              CFDataGetLength(data) >= mask.bytesPerRow * mask.height else {
++              mask.bitsPerPixel == 8, mask.colorSpace?.model == .monochrome else {
+             throw Flux2Error.invalidConfiguration("Invalid grayscale edit mask")
++        }
++        // The reference processor first resizes the pixel mask to the output
++        // image, thresholds at 0.5, then downsamples to the packed /16 grid.
++        let pixelWidth = width * 16, pixelHeight = height * 16
++        let pixelMask: CGImage
++        if mask.width == pixelWidth, mask.height == pixelHeight {
++            pixelMask = mask
++        } else {
++            guard let context = CGContext(data: nil, width: pixelWidth, height: pixelHeight,
++                bitsPerComponent: 8, bytesPerRow: pixelWidth, space: CGColorSpaceCreateDeviceGray(),
++                bitmapInfo: CGImageAlphaInfo.none.rawValue) else {
++                throw Flux2Error.invalidConfiguration("Could not resize the edit mask")
++            }
++            context.interpolationQuality = .high
++            context.draw(mask, in: CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
++            guard let resized = context.makeImage() else {
++                throw Flux2Error.invalidConfiguration("Could not resize the edit mask")
++            }
++            pixelMask = resized
++        }
++        guard let data = pixelMask.dataProvider?.data, let bytes = CFDataGetBytePtr(data),
++              CFDataGetLength(data) >= pixelMask.bytesPerRow * pixelMask.height else {
++            throw Flux2Error.invalidConfiguration("Invalid grayscale edit mask")
++        }
++        func selected(_ x: Int, _ y: Int) -> Float {
++            bytes[y * pixelMask.bytesPerRow + x] >= 128 ? 1 : 0
+         }
+         var values = [Float](repeating: 0, count: width * height)
+         for y in 0..<height {
+-            let sy = max(0, min(Double(mask.height - 1), (Double(y) + 0.5) * Double(mask.height) / Double(height) - 0.5))
+-            let y0 = Int(sy), y1 = min(mask.height - 1, Int(sy) + 1)
++            let sy = max(0, min(Double(pixelHeight - 1), (Double(y) + 0.5) * Double(pixelHeight) / Double(height) - 0.5))
++            let y0 = Int(sy), y1 = min(pixelHeight - 1, Int(sy) + 1)
+             let fy = Float(sy - Double(y0))
+             for x in 0..<width {
+-                let sx = max(0, min(Double(mask.width - 1), (Double(x) + 0.5) * Double(mask.width) / Double(width) - 0.5))
+-                let x0 = Int(sx), x1 = min(mask.width - 1, Int(sx) + 1)
++                let sx = max(0, min(Double(pixelWidth - 1), (Double(x) + 0.5) * Double(pixelWidth) / Double(width) - 0.5))
++                let x0 = Int(sx), x1 = min(pixelWidth - 1, Int(sx) + 1)
+                 let fx = Float(sx - Double(x0))
+-                let a = Float(bytes[y0 * mask.bytesPerRow + x0]) * (1 - fx) + Float(bytes[y0 * mask.bytesPerRow + x1]) * fx
+-                let b = Float(bytes[y1 * mask.bytesPerRow + x0]) * (1 - fx) + Float(bytes[y1 * mask.bytesPerRow + x1]) * fx
+-                values[y * width + x] = (a * (1 - fy) + b * fy) / 255
++                let a = selected(x0, y0) * (1 - fx) + selected(x1, y0) * fx
++                let b = selected(x0, y1) * (1 - fx) + selected(x1, y1) * fx
++                values[y * width + x] = a * (1 - fy) + b * fy
+             }
+         }
+         return MLXArray(values).reshaped([1, height * width, 1])

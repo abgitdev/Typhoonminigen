@@ -1,0 +1,163 @@
+diff --git a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+index d5fe2d8..21235c6 100644
+--- a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
++++ b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+@@ -12,6 +12,19 @@ import ImageIO
+ import AppKit
+ #endif
+ 
++/// Explicit dependencies; this pipeline never downloads or selects other weights.
++public struct Flux2ModelPaths: Sendable, Equatable {
++    public let transformer: URL
++    public let textEncoder: URL
++    public let vae: URL
++    public init(transformer: URL, textEncoder: URL, vae: URL) {
++        self.transformer = transformer; self.textEncoder = textEncoder; self.vae = vae
++    }
++    public var available: Bool {
++        [transformer, textEncoder, vae].allSatisfy { FileManager.default.fileExists(atPath: $0.path) }
++    }
++}
++
+ /// Generation mode for Flux.2
+ public enum Flux2GenerationMode: Sendable {
+     /// Text-to-Image generation
+@@ -87,6 +100,7 @@ public class Flux2Pipeline: @unchecked Sendable {
+     private var transformer: Flux2Transformer2DModel?
+ 
+     /// VAE decoder
++    private let modelPaths: Flux2ModelPaths?
+     private var vae: AutoencoderKLFlux2?
+ 
+     /// Scheduler
+@@ -128,8 +142,10 @@ public class Flux2Pipeline: @unchecked Sendable {
+         model: Flux2Model = .dev,
+         quantization: Flux2QuantizationConfig = .balanced,
+         memoryOptimization: MemoryOptimizationConfig? = nil,
+-        hfToken: String? = nil
++        hfToken: String? = nil,
++        modelPaths: Flux2ModelPaths? = nil
+     ) {
++        self.modelPaths = modelPaths
+         self.model = model
+         self.quantization = quantization
+         self.memoryOptimization = memoryOptimization ?? MemoryOptimizationConfig.recommended(
+@@ -144,6 +160,11 @@ public class Flux2Pipeline: @unchecked Sendable {
+     /// Load all required models
+     /// - Parameter progressCallback: Optional callback for download progress
+     public func loadModels(progressCallback: Flux2DownloadProgressCallback? = nil) async throws {
++        if let modelPaths {
++            guard modelPaths.available else { throw Flux2Error.modelNotLoaded("The selected model source is unavailable") }
++            isLoaded = true
++            return
++        }
+         // Check memory before loading
+         let memCheck = memoryManager.checkTextEncodingPhase(config: quantization)
+         if !memCheck.isOk {
+@@ -206,11 +227,11 @@ public class Flux2Pipeline: @unchecked Sendable {
+ 
+         case .klein4B, .klein4BBase:
+             kleinEncoder = KleinTextEncoder(variant: .klein4B, quantization: mistralQuant)
+-            try await kleinEncoder!.load()
++            try await kleinEncoder!.load(from: modelPaths?.textEncoder)
+ 
+         case .klein9B, .klein9BBase, .klein9BKV:
+             kleinEncoder = KleinTextEncoder(variant: .klein9B, quantization: mistralQuant)
+-            try await kleinEncoder!.load()
++            try await kleinEncoder!.load(from: modelPaths?.textEncoder)
+         }
+ 
+         memoryManager.logMemoryState()
+@@ -264,7 +285,7 @@ public class Flux2Pipeline: @unchecked Sendable {
+         let variant = ModelRegistry.TransformerVariant.variant(for: model, quantization: quantization.transformer)
+ 
+         // Find model path
+-        guard let modelPath = Flux2ModelDownloader.findModelPath(for: .transformer(variant)) else {
++        guard let modelPath = modelPaths?.transformer ?? Flux2ModelDownloader.findModelPath(for: .transformer(variant)) else {
+             let downloadCmd: String
+             switch model {
+             case .dev:
+@@ -425,7 +446,7 @@ public class Flux2Pipeline: @unchecked Sendable {
+ 
+         Flux2Debug.log("Loading VAE...")
+ 
+-        guard let modelPath = Flux2ModelDownloader.findModelPath(for: .vae(.standard)) else {
++        guard let modelPath = modelPaths?.vae ?? Flux2ModelDownloader.findModelPath(for: .vae(.standard)) else {
+             throw Flux2Error.modelNotLoaded("VAE weights not found")
+         }
+ 
+@@ -875,7 +896,7 @@ public class Flux2Pipeline: @unchecked Sendable {
+ 
+                     // Step 5: Reload Qwen3 for text encoding
+                     Flux2Debug.log("Reloading Qwen3 for Klein text encoding...")
+-                    try await kleinEncoder!.load()
++                    try await kleinEncoder!.load(from: modelPaths?.textEncoder)
+ 
+                     profiler.end("1b. VLM Interpretation")
+                 }
+@@ -930,7 +951,7 @@ public class Flux2Pipeline: @unchecked Sendable {
+ 
+                     // Step 5: Reload Qwen3 for text encoding
+                     Flux2Debug.log("Reloading Qwen3 for Klein text encoding...")
+-                    try await kleinEncoder!.load()
++                    try await kleinEncoder!.load(from: modelPaths?.textEncoder)
+ 
+                     // Step 6: Encode with Qwen3 (already upsampled, so upsample=false)
+                     textEmbeddings = try kleinEncoder!.encode(enhancedPrompt, upsample: false)
+@@ -1808,6 +1829,7 @@ extension Flux2Pipeline {
+ extension Flux2Pipeline {
+     /// Check if required models are downloaded
+     public var hasRequiredModels: Bool {
++        if let modelPaths { return modelPaths.available }
+         // Check transformer - use the appropriate variant for this model type and quantization
+         let transformerVariant = ModelRegistry.TransformerVariant.variant(for: model, quantization: quantization.transformer)
+         let hasTransformer = Flux2ModelDownloader.isDownloaded(.transformer(transformerVariant))
+@@ -1822,6 +1844,7 @@ extension Flux2Pipeline {
+ 
+     /// List missing models
+     public var missingModels: [ModelRegistry.ModelComponent] {
++        if modelPaths != nil { return [] }
+         var missing: [ModelRegistry.ModelComponent] = []
+ 
+         // Use the appropriate transformer variant for this model type
+diff --git a/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift b/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
+index 3b97ce3..2488e05 100644
+--- a/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
++++ b/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
+@@ -58,6 +58,10 @@ public struct SimpleLoRAConfig: Sendable {
+     // Output
+     public var outputDir: URL
+     
++    // Explicit app-selected inference files for checkpoint previews.
++    public var validationModelPaths: Flux2ModelPaths? = nil
++    public var validationQuantization: Flux2QuantizationConfig? = nil
++
+     // Validation (optional)
+     public var validationPrompts: [ValidationPromptConfig] = []
+     public var validationEveryNSteps: Int = 250
+@@ -1623,10 +1650,10 @@ public final class SimpleLoRATrainer {
+ 
+         // Create pipeline with distilled model for inference
+         let inferenceModel = modelType.inferenceVariant
+-        let inferenceQuantization: Flux2QuantizationConfig = .balanced
++        let inferenceQuantization: Flux2QuantizationConfig = config.validationQuantization ?? .balanced
+         let pipeline = Flux2Pipeline(
+             model: inferenceModel,
+-            quantization: inferenceQuantization
++            quantization: inferenceQuantization, modelPaths: config.validationModelPaths
+         )
+ 
+         // Generate images for each validation prompt
+@@ -1736,10 +1763,10 @@ public final class SimpleLoRATrainer {
+         // Create pipeline with distilled model - this loads a SECOND copy of the model!
+         // For large models, consider disabling validation (validation.prompts: [])
+         let inferenceModel = modelType.inferenceVariant
+-        let inferenceQuantization: Flux2QuantizationConfig = .balanced
++        let inferenceQuantization: Flux2QuantizationConfig = config.validationQuantization ?? .balanced
+         var pipeline: Flux2Pipeline? = Flux2Pipeline(
+             model: inferenceModel,
+-            quantization: inferenceQuantization
++            quantization: inferenceQuantization, modelPaths: config.validationModelPaths
+         )
+ 
+         // Load LoRA from checkpoint we just saved

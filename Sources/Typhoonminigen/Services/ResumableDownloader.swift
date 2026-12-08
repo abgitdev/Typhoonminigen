@@ -1,152 +1,304 @@
 import Foundation
+import CryptoKit
 
-// ============================================================
-//  Resumable HuggingFace downloader.
+// Resumable HuggingFace downloader.
 //
-//  The engine's downloaders (swift-transformers HubApi + Flux2ModelDownloader) fetch each file
-//  into a URLSession whole-file TEMP and only move it on completion — so a cancel / app-quit /
-//  network stall mid-file throws away ALL in-flight bytes (a 4 GB encoder restarts from 0).
+// The engine's downloaders (swift-transformers HubApi + Flux2ModelDownloader) fetch each file
+// into a URLSession whole-file TEMP and only move it on completion — so a cancel / app-quit /
+// network stall mid-file throws away ALL in-flight bytes (a 4 GB encoder restarts from 0).
 //
-//  This downloader STREAMS bytes straight to a `<name>.part` file on disk via an HTTP `Range`
-//  request, so an interruption keeps what it already got and the next attempt continues from the
-//  exact offset — even across an app restart (the `.part` is persistent). It also auto-retries a
-//  stalled connection (60 s idle timeout → resume). Files land FLAT (basename) in `destDir`,
-//  exactly where the engine reads models back (ModelRegistry.localPath / findQwen3ModelPath).
+// This downloader STREAMS bytes straight to a `<name>.part` file on disk via an HTTP `Range`
+// request, so an interruption keeps what it already got and the next attempt continues from the
+// exact offset — even across an app restart (the `.part` is persistent). It also auto-retries a
+// stalled connection (60 s idle timeout → resume). Files land FLAT (basename) in `destDir`.
 //
-//  Xet note: HF's `/resolve/` URL serves Xet-backed files as plain bytes via the xet-bridge CDN
-//  WITH `Accept-Ranges: bytes` — so plain HTTP Range works for LFS and Xet alike. We deliberately
-//  do NOT touch the native xet/CAS protocol (it doesn't support naive byte-range resume).
-// ============================================================
+// Xet note: HF's `/resolve/` URL serves Xet-backed files as plain bytes via the xet-bridge CDN
+// WITH `Accept-Ranges: bytes` — so plain HTTP Range works for LFS and Xet alike. The native
+// xet/CAS protocol is deliberately not used (it doesn't support naive byte-range resume).
 
 enum ResumableDownloadError: LocalizedError {
     case badURL(String)
     case http(Int, String)        // status code, repo id
     case incomplete(String)       // file name
     case badHeader(String)        // file name — remote safetensors header unreadable
+    case checksum(String)         // file name — bytes differ from the published SHA-256
 
     var errorDescription: String? {
         switch self {
-        case .badURL(let u): return "Bad download URL: \(u)"
+        case .badURL(let u): return L10n.tr("Bad download URL: \(u)")
         case .http(let code, let repo):
             switch code {
             case 401, 403:
-                return "Access denied (HTTP \(code)) for \(repo) — it's gated. Check your HuggingFace token and that you accepted the model's license on its page."
+                return L10n.tr("Access denied (HTTP \(code)) for \(repo) — it's gated. Check your HuggingFace token and that you accepted the model's license on its page.")
             case 404:
-                return "Not found (HTTP 404): \(repo)."
+                return L10n.tr("Not found (HTTP 404): \(repo).")
             default:
-                return "Download failed (HTTP \(code)) for \(repo)."
+                return L10n.tr("Download failed (HTTP \(code)) for \(repo).")
             }
         case .incomplete(let f):
-            return "Download of \(f) ended early — it will resume on the next attempt."
+            return L10n.tr("Download of \(f) ended early — it will resume on the next attempt.")
         case .badHeader(let f):
-            return "Couldn't read the safetensors header of \(f) — it may not be a safetensors file."
+            return L10n.tr("Couldn't read the safetensors header of \(f) — it may not be a safetensors file.")
+        case .checksum(let f):
+            return L10n.tr("Integrity check failed for \(f). Resume to download this file again.")
         }
     }
 }
 
-enum ResumableDownloader {
-    struct RemoteFile: Sendable { let path: String; let size: Int64 }
-
-    /// Download every model file of `repoId` (filtered to weights/config/tokenizer) into `destDir`,
-    /// resuming any partial `.part` files. `subfolder` mirrors the engine layout (nil for Klein).
-    static func download(
-        repoId: String,
-        revision: String = "main",
-        subfolder: String? = nil,
-        destDir: URL,
-        token: String?,
-        onProgress: @escaping @Sendable (Double, String) -> Void
-    ) async throws {
-        onProgress(0, "Preparing…")
-        let all = try await listFiles(repoId: repoId, revision: revision, subfolder: subfolder, token: token)
-        let files = all.filter { isWanted($0.path) }
-        guard !files.isEmpty else { throw ResumableDownloadError.http(404, repoId) }
-
-        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
-        let total = files.reduce(Int64(0)) { $0 + max(0, $1.size) }
-        var prior: Int64 = 0
-
-        for file in files {
-            try Task.checkCancellation()
-            let name = (file.path as NSString).lastPathComponent
-            let finalURL = destDir.appendingPathComponent(name)
-
-            // Already complete (size-matched) — skip, count it as done.
-            if file.size > 0, fileSize(finalURL) == file.size {
-                prior += file.size
-                report(prior, total, name, onProgress)
-                continue
-            }
-
-            let priorSnapshot = prior
-            try await downloadFile(
-                repoId: repoId, revision: revision, filePath: file.path,
-                expectedSize: file.size, finalURL: finalURL, token: token
-            ) { fileBytes in
-                report(priorSnapshot + fileBytes, total, name, onProgress)
-            }
-            prior += file.size
-        }
-        onProgress(1.0, "Download complete")
+struct HTTPByteRange: Equatable {
+    let start: Int64
+    let end: Int64
+    let total: Int64
+    init?(_ header: String?) {
+        guard let header, header.hasPrefix("bytes ") else { return nil }
+        let parts = header.dropFirst(6).split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, let total = Int64(parts[1]), total > 0 else { return nil }
+        let bounds = parts[0].split(separator: "-", omittingEmptySubsequences: false)
+        guard bounds.count == 2, let start = Int64(bounds[0]), let end = Int64(bounds[1]),
+              start >= 0, end >= start, end < total else { return nil }
+        self.start = start; self.end = end; self.total = total
     }
+}
+
+enum ResumableDownloader {
+    struct RemoteFile: Sendable { let path: String; let size: Int64; var sha256: String? = nil }
 
     // MARK: File list (HF tree API)
 
-    static func listFiles(repoId: String, revision: String = "main", subfolder: String?, token: String?) async throws -> [RemoteFile] {
-        var str = "https://huggingface.co/api/models/\(repoId)/tree/\(revision)"
-        if let subfolder, !subfolder.isEmpty { str += "/\(subfolder)" }
-        guard let url = URL(string: str) else { throw ResumableDownloadError.badURL(str) }
+    static func listFiles(repoId: String, revision: String, subfolder: String?, token: String?) async throws -> [RemoteFile] {
+        try AppRuntime.requireExternalExecution()
+        let url = try sourceURL(repoId: repoId, revision: revision, filePath: subfolder ?? "", action: "tree", api: true)
         var req = URLRequest(url: url)
         if let token, !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await URLSession.shared.data(for: req, delegate: AuthRedirectStripper.shared)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 else { throw ResumableDownloadError.http(code, repoId) }
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] ?? []
         return json.compactMap { item in
             guard (item["type"] as? String) == "file", let path = item["path"] as? String else { return nil }
             let size = (item["size"] as? NSNumber)?.int64Value ?? 0
-            return RemoteFile(path: path, size: size)
+            // LFS files publish their SHA-256 (lfs.oid); downloadSingleFile can enforce it.
+            let oid = (item["lfs"] as? [String: Any])?["oid"] as? String
+            let sha256 = oid.flatMap { $0.count == 64 && $0.allSatisfy(\.isHexDigit) ? $0.lowercased() : nil }
+            return RemoteFile(path: path, size: size, sha256: sha256)
         }
     }
 
-    private static func isWanted(_ path: String) -> Bool {
-        path.hasSuffix(".safetensors") || path.hasSuffix(".json")
-            || (path as NSString).lastPathComponent == "tokenizer.model"
-    }
+    // MARK: Single named file
 
-    // MARK: Single named file (LoRA URL import)
-
-    /// Download ONE file of `repoId` into `destDir` (flat basename), with the same Range-resume /
-    /// retry / parallel-chunk machinery as the model downloads. Returns the final file URL.
+    /// Download ONE file of `repoId` into `destDir` (flat basename) with Range resume, retries
+    /// and parallel chunks for large files. Returns the final file URL.
+    /// `retainTransferState: false` is for a caller that consumes or verifies the file
+    /// itself: on success no receipt (and no receipt hash), source identity, lock or
+    /// replaced file is left in `destDir`.
+    /// `privateNames` (user-chosen sources, the LoRA URL import): every name on disk is a
+    /// digest of the source identity and no source.json is written, so a kept partial
+    /// names no repository or file; a permanent failure (client HTTP error, published
+    /// digest mismatch) removes the whole transfer, since nothing is left to resume.
     static func downloadSingleFile(
         repoId: String,
-        revision: String = "main",
+        revision: String,
         filePath: String,
         expectedSize: Int64,
         destDir: URL,
         token: String?,
+        requireExistingDirectory: Bool = false,
+        retainTransferState: Bool = true,
+        expectedSHA256: String? = nil,
+        privateNames: Bool = false,
         onProgress: @escaping @Sendable (Double, String) -> Void
     ) async throws -> URL {
-        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
-        let name = (filePath as NSString).lastPathComponent
-        let finalURL = destDir.appendingPathComponent(name)
-        if expectedSize > 0, fileSize(finalURL) == expectedSize {   // already complete
-            onProgress(1.0, "Download complete")
+        try AppRuntime.requireExternalExecution()
+        if requireExistingDirectory {
+            guard FileManager.default.fileExists(atPath: destDir.path) else { throw CocoaError(.fileNoSuchFile) }
+        } else {
+            try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+        }
+        guard StoredPath.isRelative(filePath), expectedSize >= 0, expectedSize < 1_000_000_000_000 else {
+            throw ResumableDownloadError.badHeader("Invalid source identity")
+        }
+        let revision = try await resolvedRevision(repoId: repoId, revision: revision, token: token)
+        let identity = DownloadIdentity(repo: repoId, revision: revision, path: filePath, size: expectedSize)
+        let name = (filePath as NSString).lastPathComponent   // messages only when privateNames
+        let storedName = privateNames ? identity.key : name
+        let finalURL = try StoredPath.child(storedName, in: destDir)
+        let transfers = try StoredPath.child(".transfers", in: destDir)
+        let folder = try StoredPath.child(identity.key, in: transfers)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let lockURL = destDir.appendingPathComponent(".download-" + storedName + ".lock")
+        let lease = try StorageFileLock.acquire(at: lockURL, wait: false)
+        defer { lease.unlock() }
+        func discardTransfer() {
+            try? FileManager.default.removeItem(at: folder)
+            if (try? FileManager.default.contentsOfDirectory(atPath: transfers.path))?.isEmpty == true {
+                try? FileManager.default.removeItem(at: transfers)
+            }
+            try? FileManager.default.removeItem(at: lockURL)
+        }
+        let receiptURL = folder.appendingPathComponent("receipt.json")
+        if let data = try? Data(contentsOf: receiptURL),
+           let receipt = try? JSONDecoder().decode(DownloadReceipt.self, from: data),
+           receipt.source == identity, fileSize(finalURL) == receipt.length,
+           (try? FileDigest.sha256(finalURL, cancellable: true)) == receipt.sha256 {
+            onProgress(1.0, L10n.tr("Download complete"))
             return finalURL
         }
-        try await downloadFile(repoId: repoId, revision: revision, filePath: filePath,
-                               expectedSize: expectedSize, finalURL: finalURL, token: token) { bytes in
-            report(bytes, expectedSize, name, onProgress)
+        // Legacy .part/.chunks files outside this identity-specific folder remain untouched.
+        // A basename, a sanitized repository name and a matching length are not provenance.
+        if !privateNames {
+            try JSONEncoder().encode(identity).write(to: folder.appendingPathComponent("source.json"), options: .atomic)
         }
-        onProgress(1.0, "Download complete")
+        let staged = folder.appendingPathComponent(storedName)
+        // A crash after .part promotion can leave a completed staging name. Reuse only
+        // regular, complete bytes; damaged owned staging must re-enter normal resume.
+        if FileManager.default.fileExists(atPath: staged.path) {
+            let attributes = try FileManager.default.attributesOfItem(atPath: staged.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular else {
+                throw ResumableDownloadError.badHeader(name)
+            }
+            let length = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+            if length <= 0 || (expectedSize > 0 && length != expectedSize) {
+                try FileManager.default.removeItem(at: staged)
+            }
+        }
+        if !FileManager.default.fileExists(atPath: staged.path) {
+            do {
+                try await downloadFile(repoId: repoId, revision: revision, filePath: filePath,
+                                       expectedSize: expectedSize, finalURL: staged, token: token) { bytes in
+                    report(bytes, expectedSize, name, onProgress)
+                }
+            } catch let error as ResumableDownloadError where privateNames {
+                if isPermanent(error) { discardTransfer() }
+                // Inner messages name the digest-named .part; the user knows the file by name.
+                if case .incomplete = error { throw ResumableDownloadError.incomplete(name) }
+                throw error
+            }
+        }
+        let length = fileSize(staged)
+        guard length > 0, expectedSize == 0 || length == expectedSize else {
+            throw ResumableDownloadError.incomplete(name)
+        }
+        let digest = retainTransferState || expectedSHA256 != nil ? try FileDigest.sha256(staged, cancellable: true) : nil
+        if let expectedSHA256, digest != expectedSHA256.lowercased() {
+            // The repository's published digest identifies these bytes; never promote others.
+            try? FileManager.default.removeItem(at: staged)
+            if privateNames { discardTransfer() }
+            throw ResumableDownloadError.checksum(name)
+        }
+        let receipt = retainTransferState ? digest.map { DownloadReceipt(source: identity, length: length, sha256: $0) } : nil
+        // Preserve a pre-existing unverified final file. A crash at either rename is retryable:
+        // staged bytes and the previous file stay in this transfer's owned directory.
+        if FileManager.default.fileExists(atPath: finalURL.path) {
+            try FileManager.default.moveItem(at: finalURL, to: folder.appendingPathComponent("previous-" + UUID().uuidString))
+        }
+        try FileManager.default.moveItem(at: staged, to: finalURL)
+        if let receipt {
+            try JSONEncoder().encode(receipt).write(to: receiptURL, options: .atomic)
+        } else {
+            // The repository and file names must not outlive the consumed download.
+            discardTransfer()
+        }
+        onProgress(1.0, L10n.tr("Download complete"))
         return finalURL
+    }
+
+    /// Staging folder name for one user-chosen source (repository + revision as entered):
+    /// a digest, so the folder names no repository; re-entering the same URL finds it again.
+    static func privateStagingName(repo: String, revision: String) -> String {
+        SHA256.hash(data: Data("\(repo)@\(revision)".utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Under a private staging root: remove empty folders, and the readable staging folders
+    /// of earlier builds (whose partials cannot be resumed under the new names), then the root
+    /// once empty. A readable folder is removed only when it is provably such staging: its
+    /// name has the old sanitized form (letters, digits, '-', '_', '.', with the '-' that
+    /// replaced '/' and '@') and it holds nothing but downloader bookkeeping, at least one
+    /// item of which only the downloader writes (.transfers, .download-*.lock, *.part*).
+    /// Never acts through a link: the root and its parent must be real directories with the
+    /// root contained in the parent, only real child directories are removed, and empty
+    /// folders go with rmdir(2), which refuses one that gained content meanwhile.
+    static func sweepPrivateStaging(at root: URL) {
+        let fm = FileManager.default
+        func isRealDirectory(_ url: URL) -> Bool {
+            (try? fm.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType == .typeDirectory
+        }
+        let parent = root.deletingLastPathComponent()
+        guard isRealDirectory(parent), isRealDirectory(root),
+              (try? StoredPath.child(root.lastPathComponent, in: parent)) != nil,
+              let folders = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
+        func isEarlierStaging(_ folder: URL) -> Bool {
+            let name = folder.lastPathComponent
+            guard !name.hasPrefix("."), name.contains("-"),
+                  name.allSatisfy({ $0.isLetter || $0.isNumber || "-_.".contains($0) }),
+                  let entries = try? fm.contentsOfDirectory(atPath: folder.path), !entries.isEmpty else { return false }
+            func downloaderOnly(_ entry: String) -> Bool {
+                entry == ".transfers" || (entry.hasPrefix(".download-") && entry.hasSuffix(".lock"))
+                    || entry.hasSuffix(".part") || entry.hasSuffix(".part.chunks") || entry.hasSuffix(".part.meta")
+            }
+            // Bookkeeping is a `.transfers` folder plus regular files; a folder under any other
+            // of these names, or a link, is not something the downloader left.
+            func kind(_ entry: String) -> FileAttributeType? {
+                (try? fm.attributesOfItem(atPath: folder.appendingPathComponent(entry).path))?[.type] as? FileAttributeType
+            }
+            return entries.contains(where: downloaderOnly)
+                && entries.allSatisfy { entry in
+                    entry == ".transfers" ? kind(entry) == .typeDirectory
+                        : (downloaderOnly(entry) || entry.hasSuffix(".safetensors")) && kind(entry) == .typeRegular
+                }
+        }
+        for folder in folders where isRealDirectory(folder) {
+            let name = folder.lastPathComponent
+            let digestNamed = name.count == 64 && name.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+            if !digestNamed, isEarlierStaging(folder) {
+                try? fm.removeItem(at: folder)          // removes links inside, never their targets
+            } else {
+                _ = rmdir(folder.path)                  // fails, harmlessly, unless empty
+            }
+        }
+        _ = rmdir(root.path)
+    }
+
+    struct DownloadIdentity: Codable, Equatable, Sendable {
+        let repo: String
+        let revision: String
+        let path: String
+        let size: Int64
+        var key: String {
+            let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+            return SHA256.hash(data: try! encoder.encode(self)).map { String(format: "%02x", $0) }.joined()
+        }
+    }
+    private struct DownloadReceipt: Codable { let source: DownloadIdentity; let length: Int64; let sha256: String }
+    private static func sourceURL(repoId: String, revision: String, filePath: String = "", action: String = "resolve", api: Bool = false) throws -> URL {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+        let repo = repoId.split(separator: "/", omittingEmptySubsequences: false)
+        guard (1...2).contains(repo.count), repo.allSatisfy({ StoredPath.isComponent(String($0)) && $0.unicodeScalars.allSatisfy(allowed.contains) }),
+              !revision.isEmpty, revision.utf8.count <= 512,
+              filePath.isEmpty || StoredPath.isRelative(filePath) else { throw ResumableDownloadError.badURL("Invalid source path") }
+        let encodedRevision = revision.addingPercentEncoding(withAllowedCharacters: allowed)!
+        let suffix = filePath.isEmpty ? "" : "/" + filePath.split(separator: "/").map { String($0).addingPercentEncoding(withAllowedCharacters: allowed)! }.joined(separator: "/")
+        guard let url = URL(string: "https://huggingface.co/" + (api ? "api/models/" : "") + repoId + "/" + action + "/" + encodedRevision + suffix) else { throw ResumableDownloadError.badURL("Invalid source path") }
+        return url
+    }
+    private static func resolvedRevision(repoId: String, revision: String, token: String?) async throws -> String {
+        let url = try sourceURL(repoId: repoId, revision: revision, action: "revision", api: true)
+        if revision.count == 40, revision.allSatisfy(\.isHexDigit) { return revision.lowercased() }
+        var request = URLRequest(url: url)
+        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        let (data, response) = try await URLSession.shared.data(for: request, delegate: AuthRedirectStripper.shared)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let sha = json["sha"] as? String, sha.count == 40, sha.allSatisfy(\.isHexDigit) else {
+            throw ResumableDownloadError.badHeader("The source revision could not be confirmed")
+        }
+        return sha.lowercased()
     }
 
     /// Fetch JUST the safetensors JSON header of a remote file via HTTP Range (8-byte length
     /// prefix, then the header bytes) — the pre-flight compatibility gate reads tier/format
     /// from this without downloading the tensor data.
     static func fetchSafetensorsHeader(
-        repoId: String, revision: String = "main", filePath: String, token: String?
+        repoId: String, revision: String, filePath: String, token: String?
     ) async throws -> Data {
         let name = (filePath as NSString).lastPathComponent
         let prefix = try await fetchRange(repoId: repoId, revision: revision, filePath: filePath,
@@ -169,8 +321,7 @@ enum ResumableDownloader {
         repoId: String, revision: String, filePath: String,
         from: Int64, to: Int64, token: String?
     ) async throws -> Data {
-        let str = "https://huggingface.co/\(repoId)/resolve/\(revision)/\(filePath)"
-        guard let url = URL(string: str) else { throw ResumableDownloadError.badURL(str) }
+        let url = try sourceURL(repoId: repoId, revision: revision, filePath: filePath)
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         if let token, !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
@@ -178,6 +329,7 @@ enum ResumableDownloader {
 
         // Same cross-host Authorization strip as the streaming delegates — this range GET
         // carries the token and follows the /resolve/ 302 to the CDN like everything else.
+        try AppRuntime.requireExternalExecution()
         let (bytes, resp) = try await URLSession.shared.bytes(for: req, delegate: AuthRedirectStripper.shared)
         let http = resp as? HTTPURLResponse
         let code = http?.statusCode ?? 0
@@ -209,8 +361,7 @@ enum ResumableDownloader {
     // MARK: Shared transfer plumbing
 
     /// One URLSession recipe for BOTH transfer paths (sequential stream + every parallel
-    /// segment) — they used to carry duplicated literal copies of this config, which is
-    /// exactly how a future tweak would fix one path and silently miss the other.
+    /// segment), so a config change cannot reach one path and silently miss the other.
     /// 60 s idle timeout is what turns a stalled connection into a resume-retry; the 24 h
     /// resource ceiling covers multi-GB weights on slow links.
     private static func makeTransferSession(delegate: URLSessionDataDelegate) -> URLSession {
@@ -226,6 +377,25 @@ enum ResumableDownloader {
     /// the sequential and the chunked retry loops.
     private static let retryBackoffNanos: UInt64 = 2_000_000_000
 
+    /// Failures a repeated request cannot fix: a client HTTP status (except timeout and
+    /// rate limit) or a full, read-only or forbidden destination. Both retry loops surface
+    /// these at once instead of after six backoff rounds.
+    private static func isPermanent(_ error: Error) -> Bool {
+        if case ResumableDownloadError.http(let code, _) = error {
+            return (400..<500).contains(code) && code != 408 && code != 429
+        }
+        let error = error as NSError
+        switch error.domain {
+        case NSPOSIXErrorDomain:
+            return [ENOSPC, EDQUOT, EROFS, EACCES, EPERM].contains(Int32(error.code))
+        case NSCocoaErrorDomain:
+            return [CocoaError.Code.fileWriteOutOfSpace, .fileWriteVolumeReadOnly, .fileWriteNoPermission]
+                .contains(CocoaError.Code(rawValue: error.code))
+        default:
+            return false
+        }
+    }
+
     // MARK: Single file (Range-resume + retry; large files go parallel-chunked)
 
     private static func downloadFile(
@@ -239,19 +409,16 @@ enum ResumableDownloader {
         // sidecar: created with the first response, removed on promote/restart.
         let metaURL = URL(fileURLWithPath: finalURL.path + ".part.meta")
 
-        // Belt-and-braces against the preallocated-.part-masquerades-as-complete corruption:
-        // a chunk-sized .part of EXACTLY expectedSize with NO sidecar is never a legitimate
-        // sequential leftover. Proof against the promote path below: the sequential loop
-        // breaks the moment fileSize(partURL) == expectedSize and the very same call then
-        // moveItem()s the .part away — a genuinely-complete sequential .part only survives a
-        // crash in the instants between its last byte and that rename. The overwhelmingly
-        // likely origin of this state is the pre-fix chunked path, which truncated the .part
-        // to full size BEFORE its first (and silently try?-failing) sidecar persist — leaving
-        // a ZERO-FILLED shell that the next attempt would classify as a completed legacy
-        // sequential download and promote as real weights (only 4B-8bit has a SHA pin to
-        // catch that). The two cases are indistinguishable from here, so delete and restart:
-        // at worst that re-downloads one genuinely-complete file in the vanishingly rare
-        // crash-before-rename case. Correctness wins.
+        // Guard against a preallocated .part masquerading as complete: a chunk-sized .part
+        // of EXACTLY expectedSize with NO sidecar is never a trustworthy sequential leftover.
+        // The sequential loop breaks the moment fileSize(partURL) == expectedSize and the
+        // very same call then moveItem()s the .part away, so a genuinely complete sequential
+        // .part only survives a crash between its last byte and that rename. A chunked .part,
+        // by contrast, is truncated to full size and stays ZERO-FILLED until its segments
+        // land; without its sidecar it would be classified as a completed sequential download
+        // and promoted as real weights. The two cases are indistinguishable from here, so
+        // delete and restart: at worst that re-downloads one complete file after a rare
+        // crash-before-rename.
         let hasSidecar = FileManager.default.fileExists(atPath: sidecarURL.path)
         if !hasSidecar, expectedSize >= chunkThreshold, fileSize(partURL) == expectedSize {
             try? FileManager.default.removeItem(at: partURL)
@@ -259,8 +426,7 @@ enum ResumableDownloader {
         }
 
         // PARALLEL fast path for big files: N concurrent range streams into a preallocated
-        // .part (the single-stream path leaves most of the link idle — FluxForge's downloader
-        // was ~7× faster on the same 8 GB for exactly this reason). A pre-existing SEQUENTIAL
+        // .part (the single-stream path leaves most of the link idle). A pre-existing SEQUENTIAL
         // .part (no chunk map) keeps its bytes and stays on the sequential path (except the
         // suspicious exactly-full-size case handled above).
         let legacySequentialPart = fileSize(partURL) > 0 && !hasSidecar
@@ -292,7 +458,6 @@ enum ResumableDownloader {
                 try? FileManager.default.removeItem(at: partURL); offset = 0
                 try? FileManager.default.removeItem(at: metaURL)   // validator described the removed bytes
             }
-            if expectedSize > 0, offset == expectedSize { break }   // .part already complete
 
             // Revision-splice gate: a bare `bytes=offset-` resumes blindly, so a repo
             // force-pushed between attempts (or across an app restart) with a SAME-SIZE file
@@ -301,24 +466,31 @@ enum ResumableDownloader {
             // lives in .part.meta; a resume sends it as `If-Range`, making the Range
             // conditional: on mismatch the server answers 200 + full body, and
             // StreamToFileDelegate already truncates + restarts on any 200 (verified below).
-            // A .part with NO meta (pre-fix residue) can't be validated at all → restart it
-            // from zero, once. An EMPTY stored validator means the server offered none on the
-            // first response — resume unvalidated (the pre-fix behavior) rather than looping
-            // fruitless restarts against a validator-less server.
+            // A .part with NO usable meta can't be validated at all → restart it
+            // from zero. Missing, weak and date validators always restart the current file.
             var ifRange: String? = nil
             if offset > 0 {
-                if let stored = loadPartValidator(metaURL) {
-                    ifRange = stored.isEmpty ? nil : stored
+                if let data = try? Data(contentsOf: metaURL),
+                   let meta = try? JSONDecoder().decode(PartMeta.self, from: data), meta.version == sidecarVersion,
+                   let durable = meta.durableLength, durable > 0, durable <= offset,
+                   let strong = strongValidator(meta.etag) {
+                    ifRange = strong
+                    if durable < offset {
+                        let handle = try FileHandle(forWritingTo: partURL); defer { try? handle.close() }
+                        try handle.truncate(atOffset: UInt64(durable))
+                        offset = durable
+                    }
                 } else {
                     try? FileManager.default.removeItem(at: partURL)
                     offset = 0
                 }
             }
 
+            if expectedSize > 0, offset == expectedSize { break }
             do {
                 try await fetchInto(partURL: partURL, metaURL: metaURL, repoId: repoId,
                                     revision: revision, filePath: filePath, offset: offset,
-                                    ifRange: ifRange, token: token,
+                                    ifRange: ifRange, token: token, expectedSize: expectedSize,
                                     onFileBytes: onFileBytes)
                 break   // success
             } catch is CancellationError {
@@ -326,7 +498,7 @@ enum ResumableDownloader {
             } catch let e as URLError where e.code == .cancelled {
                 throw CancellationError()
             } catch {
-                if attempt >= maxAttempts { throw error }
+                if attempt >= maxAttempts || isPermanent(error) { throw error }
                 // transient (stall/timeout/drop) → back off, then resume from the larger .part
                 try? await Task.sleep(nanoseconds: retryBackoffNanos)
             }
@@ -345,16 +517,16 @@ enum ResumableDownloader {
             try FileManager.default.removeItem(at: finalURL)
         }
         try FileManager.default.moveItem(at: partURL, to: finalURL)
-        try? FileManager.default.removeItem(at: metaURL)   // its .part is promoted — validator done
+        try? FileManager.default.removeItem(at: metaURL)
+        try? FileManager.default.removeItem(at: sidecarURL)
     }
 
     private static func fetchInto(
         partURL: URL, metaURL: URL, repoId: String, revision: String, filePath: String,
-        offset: Int64, ifRange: String?, token: String?,
+        offset: Int64, ifRange: String?, token: String?, expectedSize: Int64,
         onFileBytes: @escaping @Sendable (Int64) -> Void
     ) async throws {
-        let str = "https://huggingface.co/\(repoId)/resolve/\(revision)/\(filePath)"
-        guard let url = URL(string: str) else { throw ResumableDownloadError.badURL(str) }
+        let url = try sourceURL(repoId: repoId, revision: revision, filePath: filePath)
         var req = URLRequest(url: url)
         if let token, !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         if offset > 0 {
@@ -364,7 +536,7 @@ enum ResumableDownloader {
             if let ifRange { req.setValue(ifRange, forHTTPHeaderField: "If-Range") }
         }
 
-        let delegate = StreamToFileDelegate(partURL: partURL, metaURL: metaURL, requestedOffset: offset, repoId: repoId, onFileBytes: onFileBytes)
+        let delegate = StreamToFileDelegate(partURL: partURL, metaURL: metaURL, requestedOffset: offset, expectedSize: expectedSize, repoId: repoId, validator: ifRange, onFileBytes: onFileBytes)
         let session = makeTransferSession(delegate: delegate)
         defer { session.finishTasksAndInvalidate() }
         let task = session.dataTask(with: req)
@@ -397,66 +569,72 @@ enum ResumableDownloader {
     /// Version stamp shared by BOTH sidecar formats (.part.chunks container + .part.meta).
     /// Bump it whenever the meaning of persisted fields changes — an old-version (or
     /// unversioned) sidecar is REJECTED on load, never migrated.
-    fileprivate static let sidecarVersion = 2
+    fileprivate static let sidecarVersion = 4
 
-    /// v2 `.part.chunks` container. v1 was a BARE `[ChunkState]` JSON array whose `done`
-    /// values could be INFLATED: the pre-rewrite accounting folded fire-and-forget display
-    /// flushes into the persisted counters, so a retry could persist `done` past bytes that
-    /// were never written. Trusting a v1 map verbatim would inherit those zero-filled holes
-    /// into a file that then passes the size check. The version gate makes rejection explicit;
-    /// a v1 array also fails the container decode outright (array vs object). On rejection the
-    /// .part file is kept and the chunks restart from zero over it.
+    /// Versioned `.part.chunks` container. The original format was a BARE `[ChunkState]` JSON
+    /// array whose `done` values could be INFLATED (fire-and-forget display flushes were folded
+    /// into the persisted counters, so a retry could persist `done` past bytes that were never
+    /// written). Trusting such a map would inherit zero-filled holes into a file that then
+    /// passes the size check. The version gate makes rejection explicit; a bare array also
+    /// fails the container decode outright (array vs object). On rejection the .part file is
+    /// kept and the chunks restart from zero over it.
     fileprivate struct ChunkSidecar: Codable {
         var version: Int
-        /// Revision validator (ETag, or Last-Modified fallback) of the repo file these bytes
-        /// came from; "" = the server offered none (resume then proceeds unvalidated).
+        /// Strong revision validator (quoted ETag) of the repo file these bytes came from;
+        /// a resume requires it to match a fresh HEAD (see downloadFileChunked).
         var etag: String
         var chunks: [ChunkState]
+        /// Resume attempts in a row that ended with a whole-file (200) answer to a ranged
+        /// request and credited no byte. Optional: sidecars written before it existed decode as 0,
+        /// and older readers ignore the key.
+        var wholeFileAnswers: Int? = nil
     }
+
+    /// The third such attempt in a row gives up on ranges for this partial (see downloadFileChunked).
+    fileprivate static let wholeFileFallbackAttempts = 3
 
     /// Sequential-path `.part.meta` sidecar: just the revision validator for the plain-stream
     /// `.part` (which has no chunk map to carry it). Same version gate as the chunk sidecar.
     fileprivate struct PartMeta: Codable {
         var version: Int
-        var etag: String   // "" = server offered no validator → resume unvalidated
+        var etag: String   // "" = server offered no validator → restart without a strong validator
+        var durableLength: Int64? = nil
     }
 
     /// Chunking impossible (server ignored a mid-file Range / preallocation failed) —
     /// the caller falls back to the sequential stream. Never surfaced to the user.
     fileprivate struct RangeUnsupported: Error {}
 
+    /// A segment's 206 named a different ETag than the HEAD probe.
+    fileprivate struct ValidatorMismatch: Error {}
+
     /// Best-effort persist for the RUNNING download (throttled updates + persistNow). The
     /// INITIAL persist of a fresh map deliberately does NOT go through here — it must throw
     /// (see downloadFileChunked): losing a mid-run update only under-counts progress, but
     /// losing the very first map would leave a full-size .part unclassifiable.
-    fileprivate static func persistSidecar(_ chunks: [ChunkState], etag: String, to url: URL) {
-        if let data = try? JSONEncoder().encode(ChunkSidecar(version: sidecarVersion, etag: etag, chunks: chunks)) {
+    fileprivate static func persistSidecar(_ chunks: [ChunkState], etag: String, wholeFileAnswers: Int, to url: URL) {
+        if let data = try? JSONEncoder().encode(ChunkSidecar(version: sidecarVersion, etag: etag, chunks: chunks,
+                                                             wholeFileAnswers: wholeFileAnswers > 0 ? wholeFileAnswers : nil)) {
             try? data.write(to: url, options: .atomic)
         }
     }
 
-    /// Stored validator of a sequential `.part` (nil = no/invalid/old-version meta → the
-    /// .part can't be validated and must restart; "" = validated as "server offers none").
-    private static func loadPartValidator(_ url: URL) -> String? {
-        guard let data = try? Data(contentsOf: url),
-              let meta = try? JSONDecoder().decode(PartMeta.self, from: data),
-              meta.version == sidecarVersion else { return nil }
-        return meta.etag
-    }
+    /// Sequential streams record their durable length at least this often (see StreamToFileDelegate).
+    fileprivate static let durableCheckpointBytes: Int64 = 32 << 20
 
     /// Written by StreamToFileDelegate BEFORE the first body byte lands (fileprivate for that).
-    fileprivate static func storePartValidator(_ etag: String, to url: URL) {
-        if let data = try? JSONEncoder().encode(PartMeta(version: sidecarVersion, etag: etag)) {
+    fileprivate static func storePartValidator(_ etag: String, length: Int64 = 0, to url: URL) {
+        if let data = try? JSONEncoder().encode(PartMeta(version: sidecarVersion, etag: etag, durableLength: length)) {
             try? data.write(to: url, options: .atomic)
         }
     }
 
-    /// Current revision validator of a repo file: the ETag (Last-Modified fallback) of a HEAD
-    /// on the /resolve/ URL. Best-effort — nil when the request fails or carries no validator,
-    /// in which case splice-validation degrades to the pre-fix "resume blindly" for this file
-    /// (refusing a multi-GB download over a missing header would hurt more).
+    /// Current revision validator of a repo file: the ETag of a HEAD on the /resolve/ URL.
+    /// nil when the probe was inconclusive (request failed, timeout, 408/429, 5xx); "" when
+    /// the server answered without an ETag. A definite client error (401/403/404 …) throws
+    /// the same HTTP error a download request would. Only a strong (quoted) ETag permits chunking.
     ///
-    /// WHY a HEAD probe (design choice, fix #4): the chunked path can't lean on If-Range the
+    /// Why a HEAD probe: the chunked path can't lean on If-Range the
     /// way the sequential path does — SegmentDelegate must refuse ANY 200 body (writing a
     /// full-file body at a mid-file offset corrupts the other workers' segments), so the
     /// 200-full-restart a mismatched If-Range produces is unusable there. Comparing validators
@@ -465,9 +643,8 @@ enum ResumableDownloader {
     /// file. (A force-push in the seconds mid-transfer remains theoretically possible — the
     /// same exposure any single-shot HTTP download has.)
     private static func fetchValidator(repoId: String, revision: String, filePath: String,
-                                       token: String?) async -> String? {
-        let str = "https://huggingface.co/\(repoId)/resolve/\(revision)/\(filePath)"
-        guard let url = URL(string: str) else { return nil }
+                                       token: String?) async throws -> String? {
+        guard let url = try? sourceURL(repoId: repoId, revision: revision, filePath: filePath) else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "HEAD"
         req.cachePolicy = .reloadIgnoringLocalCacheData
@@ -477,8 +654,11 @@ enum ResumableDownloader {
         // S3-style hosts REJECT doubly-authenticated requests, so the probe would fail for
         // exactly the gated repos this validator protects, silently disabling the revision gate.
         guard let (_, resp) = try? await URLSession.shared.data(for: req, delegate: AuthRedirectStripper.shared),
-              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return nil }
-        return http.value(forHTTPHeaderField: "ETag") ?? http.value(forHTTPHeaderField: "Last-Modified")
+              let http = resp as? HTTPURLResponse else { return nil }
+        let answer = ResumableDownloadError.http(http.statusCode, repoId)
+        if http.statusCode != 405, isPermanent(answer) { throw answer }   // 405: HEAD itself refused
+        guard (200...299).contains(http.statusCode) else { return nil }
+        return http.value(forHTTPHeaderField: "ETag") ?? ""
     }
 
     private static func downloadFileChunked(
@@ -489,33 +669,33 @@ enum ResumableDownloader {
         // Revision validator FIRST (one cheap HEAD per multi-GB file): the resume gate below
         // compares it against the sidecar's stored value, and a fresh sidecar records it.
         // See fetchValidator for why a HEAD probe and not per-segment If-Range.
-        let currentValidator = await fetchValidator(repoId: repoId, revision: revision,
-                                                    filePath: filePath, token: token)
+        let currentValidator = try await fetchValidator(repoId: repoId, revision: revision,
+                                                        filePath: filePath, token: token)
         try Task.checkCancellation()
+        var saved: ChunkSidecar? = nil
+        if let data = try? Data(contentsOf: sidecarURL),
+           let decoded = try? JSONDecoder().decode(ChunkSidecar.self, from: data),
+           decoded.version == sidecarVersion,   // old/unknown versions are UNTRUSTED — see ChunkSidecar
+           validCoverage(decoded.chunks, total: expectedSize),
+           fileSize(partURL) == expectedSize {
+            saved = decoded
+        }
+        guard let currentValidator = currentValidator.flatMap(strongValidator) else {
+            // A failed probe (offline after wake, 5xx) or an answer without a strong ETag
+            // does not prove the server cannot serve ranges. Recorded progress stays on
+            // disk for the next attempt; only a download with nothing to lose falls back
+            // to the sequential stream, whose caller discards the chunk scaffolding.
+            if saved?.chunks.contains(where: { $0.done > 0 }) == true {
+                throw ResumableDownloadError.incomplete(partURL.lastPathComponent)
+            }
+            throw RangeUnsupported()
+        }
 
         // Load a resumable chunk map, or preallocate a fresh (sparse) full-size .part + map.
         var resumed: [ChunkState]? = nil
-        var etag = currentValidator ?? ""
-        if let data = try? Data(contentsOf: sidecarURL),
-           let saved = try? JSONDecoder().decode(ChunkSidecar.self, from: data),
-           saved.version == sidecarVersion,   // old/unknown versions are UNTRUSTED — see ChunkSidecar
-           !saved.chunks.isEmpty,
-           saved.chunks.reduce(Int64(0), { $0 + $1.length }) == expectedSize,
-           saved.chunks.allSatisfy({ $0.done >= 0 && $0.done <= $0.length }),
-           fileSize(partURL) == expectedSize {
-            // Structurally sound v2 map. Revision-splice gate before trusting it: resume ONLY
-            // when the bytes on disk are provably of the same repo revision. Both validators
-            // present but different = the repo was force-pushed (with a same-size file — the
-            // size checks can't see it) → the .part holds another revision's bytes → discard
-            // the map and restart the chunks from zero. Either side missing = can't compare →
-            // resume anyway (best-effort: discarding GBs over a header hiccup would hurt more
-            // than the pre-fix status quo this degrades to).
-            if let current = currentValidator, !saved.etag.isEmpty, saved.etag != current {
-                resumed = nil
-            } else {
-                resumed = saved.chunks
-                if !saved.etag.isEmpty { etag = saved.etag }
-            }
+        let etag = currentValidator
+        if let saved, saved.etag == currentValidator {
+            resumed = saved.chunks
         }
         // (A rejected/missing sidecar keeps the .part file — the fresh all-zero map below
         // simply re-downloads every byte over it.)
@@ -532,15 +712,14 @@ enum ResumableDownloader {
                 offset += len
             }
             // CRASH ORDERING — the sidecar is written STRICTLY BEFORE the full-size truncate,
-            // and this first persist THROWS. The old order (truncate first, sidecar later via
-            // a silent try?) opened the corruption this file was audited for: a quit/crash/
-            // failed persist between the two left a full-size ZERO-FILLED .part with no
-            // sidecar, which the next attempt classified as a completed legacy sequential
-            // download and promoted as real weights. Writing the (tiny, atomic) all-zero map
-            // first means a crash at any point leaves either nothing, a sidecar without a
-            // .part (rebuilt fresh next time), or a consistent sidecar + .part pair. And if
-            // this very first persist can't be written (disk full / permissions), the download
-            // must FAIL LOUDLY here — falling through would resurrect the zero-fill bug.
+            // and this first persist THROWS. Truncating first (or persisting via a silent try?)
+            // would let a quit/crash/failed persist between the two leave a full-size
+            // ZERO-FILLED .part with no sidecar, which the next attempt would classify as a
+            // completed sequential download and promote as real weights. Writing the (tiny,
+            // atomic) all-zero map first means a crash at any point leaves either nothing, a
+            // sidecar without a .part (rebuilt fresh next time), or a consistent sidecar + .part
+            // pair. If this very first persist can't be written (disk full / permissions), the
+            // download must FAIL LOUDLY here rather than fall through to the zero-filled state.
             let data = try JSONEncoder().encode(ChunkSidecar(version: sidecarVersion, etag: etag, chunks: fresh))
             try data.write(to: sidecarURL, options: .atomic)
 
@@ -554,7 +733,8 @@ enum ResumableDownloader {
             chunks = fresh
         }
 
-        let coordinator = ChunkCoordinator(chunks: chunks, etag: etag, sidecarURL: sidecarURL, onTotal: onFileBytes)
+        let coordinator = ChunkCoordinator(chunks: chunks, etag: etag, wholeFileAnswers: resumed != nil ? saved?.wholeFileAnswers ?? 0 : 0,
+                                           sidecarURL: sidecarURL, onTotal: onFileBytes)
         let maxAttempts = 6
         var attempt = 0
         while true {
@@ -568,7 +748,7 @@ enum ResumableDownloader {
                                 try Task.checkCancellation()
                                 try await fetchSegment(job, repoId: repoId, revision: revision,
                                                        filePath: filePath, partURL: partURL,
-                                                       token: token, coordinator: coordinator)
+                                                       token: token, expectedSize: expectedSize, validator: etag, coordinator: coordinator)
                             }
                         }
                     }
@@ -579,11 +759,23 @@ enum ResumableDownloader {
                 await coordinator.persistNow(); throw CancellationError()
             } catch let e as URLError where e.code == .cancelled {
                 await coordinator.persistNow(); throw CancellationError()
-            } catch is RangeUnsupported {
-                await coordinator.persistNow(); throw RangeUnsupported()
+            } catch let error where error is RangeUnsupported || error is ValidatorMismatch {
+                // A segment answered with the whole file (200: a proxy or edge ignored Range)
+                // or with another ETag spelling. Neither shows that this server cannot serve
+                // ranges, and credited chunks are valid bytes: keep them for the next attempt,
+                // whose HEAD decides between resume and a fresh map. Only a download with
+                // nothing credited falls back to the single stream - or a partial whose path
+                // answered whole files on the third attempt in a row without adding a byte
+                // (e.g. a TLS-inspecting proxy): that one could never finish otherwise.
+                let wholeFileAnswers = error is RangeUnsupported ? await coordinator.noteWholeFileAnswer() : 0
+                await coordinator.persistNow()
+                if await coordinator.hasProgress, wholeFileAnswers < wholeFileFallbackAttempts {
+                    throw ResumableDownloadError.incomplete(partURL.lastPathComponent)
+                }
+                throw RangeUnsupported()
             } catch {
                 await coordinator.persistNow()
-                if attempt >= maxAttempts { throw error }
+                if attempt >= maxAttempts || isPermanent(error) { throw error }
                 try? await Task.sleep(nanoseconds: retryBackoffNanos)   // transient → back off, resume
                 await coordinator.requeueUnfinished()
             }
@@ -593,29 +785,28 @@ enum ResumableDownloader {
         guard await coordinator.allDone else {
             throw ResumableDownloadError.incomplete(partURL.lastPathComponent)
         }
-        try? FileManager.default.removeItem(at: sidecarURL)
     }
 
     private static func fetchSegment(
         _ job: ChunkCoordinator.Job, repoId: String, revision: String, filePath: String,
-        partURL: URL, token: String?, coordinator: ChunkCoordinator
+        partURL: URL, token: String?, expectedSize: Int64, validator: String, coordinator: ChunkCoordinator
     ) async throws {
         let from = job.start + job.done
         let to = job.start + job.length - 1
         guard from <= to else { await coordinator.release(job.index); return }
 
-        let str = "https://huggingface.co/\(repoId)/resolve/\(revision)/\(filePath)"
-        guard let url = URL(string: str) else { throw ResumableDownloadError.badURL(str) }
+        let url = try sourceURL(repoId: repoId, revision: revision, filePath: filePath)
         var req = URLRequest(url: url)
         if let token, !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         req.setValue("bytes=\(from)-\(to)", forHTTPHeaderField: "Range")
+        req.setValue(validator, forHTTPHeaderField: "If-Range")
 
         let index = job.index
         // The delegate's flushes feed ONLY the progress display — they're posted as
         // fire-and-forget Tasks from URLSession's queue, so they are unordered and can land
         // arbitrarily late. The AUTHORITATIVE per-chunk accounting happens below, in this
         // awaited scope, from the delegate's synchronous byte counter.
-        let delegate = SegmentDelegate(partURL: partURL, writeOffset: from, repoId: repoId,
+        let delegate = SegmentDelegate(partURL: partURL, writeOffset: from, writeLength: to - from + 1, totalSize: expectedSize, repoId: repoId, validator: validator,
                                        onBytes: { n in Task { await coordinator.noteDisplayBytes(index, n) } })
         let session = makeTransferSession(delegate: delegate)
         defer { session.finishTasksAndInvalidate() }
@@ -634,22 +825,36 @@ enum ResumableDownloader {
             // actually wrote (they sit at their correct absolute offsets in the .part) and
             // release the claim. Awaited HERE — strictly before the retry loop can requeue and
             // re-claim the chunk — so a late display flush can never be double-counted into
-            // the resume offset (that was race (b): overlapped bytes marked done → the
-            // preallocated .part promoted with a zero-filled hole in the chunk's tail).
+            // the resume offset (overlapped bytes marked done would let the preallocated .part
+            // be promoted with a zero-filled hole in the chunk's tail).
             await coordinator.attemptEnded(index, wrote: delegate.bytesWritten)
             throw error
         }
         // AUTHORITATIVE accounting, success path: runs before this group task returns, i.e.
-        // strictly before waitForAll → allDone — so the old race (a), a final fire-and-forget
-        // flush landing after the completion check and yielding a spurious `.incomplete` on a
-        // fully-written file, can no longer exist. done == length keeps the chunk unclaimable.
+        // strictly before waitForAll → allDone — so a final fire-and-forget flush landing
+        // after the completion check cannot yield a spurious `.incomplete` on a fully-written
+        // file. done == length keeps the chunk unclaimable.
         await coordinator.attemptEnded(index, wrote: delegate.bytesWritten)
+    }
+
+    static func strongValidator(_ value: String) -> String? {
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.hasPrefix("\"") && text.hasSuffix("\"") && text.count > 2 ? text : nil
+    }
+    fileprivate static func validCoverage(_ chunks: [ChunkState], total: Int64) -> Bool {
+        guard total > 0, !chunks.isEmpty, chunks.count <= 100_000 else { return false }
+        var next: Int64 = 0
+        for chunk in chunks {
+            guard chunk.start == next, chunk.length > 0, chunk.length <= total - next,
+                  chunk.done >= 0, chunk.done <= chunk.length else { return false }
+            next += chunk.length
+        }
+        return next == total
     }
 
     // MARK: helpers
 
     /// Start byte of a "Content-Range: bytes START-END/TOTAL" header (-1 if absent/unparseable).
-    /// (Same parser as the two delegates below — they're private classes, so it's mirrored here.)
     private static func contentRangeStart(_ header: String?) -> Int64 {
         guard let header, let r = header.range(of: "bytes ") else { return -1 }
         let rest = header[r.upperBound...]
@@ -665,7 +870,21 @@ enum ResumableDownloader {
     private static func report(_ done: Int64, _ total: Int64, _ name: String,
                                _ onProgress: @escaping @Sendable (Double, String) -> Void) {
         let frac = total > 0 ? min(0.999, Double(done) / Double(total)) : 0
-        onProgress(frac, "Downloading \(name) · \(Int(frac * 100))%")
+        onProgress(frac, L10n.tr("Downloading \(name) · \(Int(frac * 100))%"))
+    }
+}
+
+/// In an extension, so the memberwise init stays. A corrupt whole-file count is clamped to
+/// 0...wholeFileFallbackAttempts, and a non-integer is ignored: it neither traps nor rejects
+/// the valid chunks it sits beside.
+extension ResumableDownloader.ChunkSidecar {
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decode(Int.self, forKey: .version)
+        etag = try container.decode(String.self, forKey: .etag)
+        chunks = try container.decode([ResumableDownloader.ChunkState].self, forKey: .chunks)
+        wholeFileAnswers = ((try? container.decodeIfPresent(Int.self, forKey: .wholeFileAnswers)) ?? nil)
+            .map { min(max($0, 0), ResumableDownloader.wholeFileFallbackAttempts) }
     }
 }
 
@@ -677,15 +896,14 @@ enum ResumableDownloader {
 ///    and the per-chunk resume offset (`claimNext` / the persisted sidecar).
 ///  • `noteDisplayBytes` — fire-and-forget flushes from the URLSession delegates. They feed
 ///    a display-only overlay so the progress bar moves mid-segment; they can arrive late or
-///    out of order, which is exactly why they must never touch `chunks[].done`. (The old
-///    design fed them into the real counters: a flush landing after waitForAll produced a
-///    spurious `.incomplete` on a complete file, and one landing after a retry re-claimed
-///    the chunk double-counted overlapped bytes — a chunk read "done" with a never-written
-///    tail, and the promoted file passed the size check because the .part is preallocated.)
+///    out of order, which is exactly why they must never touch `chunks[].done`. (Fed into the
+///    real counters, a flush landing after waitForAll would produce a spurious `.incomplete`
+///    on a complete file, and one landing after a retry re-claimed the chunk would double-count
+///    overlapped bytes — a chunk reading "done" with a never-written tail, and the promoted
+///    file passing the size check because the .part is preallocated.)
 ///
-/// The sidecar is the v2 container (version + revision etag + [ChunkState]); v1 bare-array
-/// sidecars are REJECTED on load (their `done` could be inflated by the old display-byte
-/// accounting) and the chunks restart from zero. `done` is only ever advanced from awaited
+/// The sidecar is the versioned container (version + revision etag + [ChunkState]); older or
+/// bare-array sidecars are REJECTED on load and the chunks restart from zero. `done` is only ever advanced from awaited
 /// attempt results, and the segment delegate fsyncs its handle before the continuation
 /// resumes — so by the time a `done` value reaches the persisted sidecar, the bytes it
 /// covers are durable on disk. A hard crash/power loss can therefore lose only the current
@@ -707,10 +925,17 @@ private actor ChunkCoordinator {
     private let onTotal: @Sendable (Int64) -> Void
     private var lastPersist = Date()
     private var lastReported: Int64 = 0
+    /// Credited bytes when this attempt started, and the persisted whole-file streak:
+    /// any attempt that credits a byte resets the streak (see noteWholeFileAnswer).
+    private let doneAtStart: Int64
+    private var wholeFileAnswers: Int
 
-    init(chunks: [ResumableDownloader.ChunkState], etag: String, sidecarURL: URL, onTotal: @escaping @Sendable (Int64) -> Void) {
+    init(chunks: [ResumableDownloader.ChunkState], etag: String, wholeFileAnswers: Int, sidecarURL: URL,
+         onTotal: @escaping @Sendable (Int64) -> Void) {
         self.chunks = chunks
         self.totalLength = chunks.reduce(Int64(0)) { $0 + $1.length }
+        self.doneAtStart = chunks.reduce(Int64(0)) { $0 + $1.done }
+        self.wholeFileAnswers = wholeFileAnswers
         self.etag = etag
         self.sidecarURL = sidecarURL
         self.onTotal = onTotal
@@ -746,10 +971,19 @@ private actor ChunkCoordinator {
         displayInFlight[index] = nil
         claimed.remove(index)                       // done == length keeps it unclaimable
         reportTotal()
-        if Date().timeIntervalSince(lastPersist) > 2 {   // same cadence as before the fix
+        if Date().timeIntervalSince(lastPersist) > 2 {
             lastPersist = Date()
-            ResumableDownloader.persistSidecar(chunks, etag: etag, to: sidecarURL)
+            ResumableDownloader.persistSidecar(chunks, etag: etag, wholeFileAnswers: streak, to: sidecarURL)
         }
+    }
+
+    private var addedBytes: Bool { chunks.reduce(Int64(0)) { $0 + $1.done } > doneAtStart }
+    /// The persisted streak: zero once this attempt credited a byte.
+    private var streak: Int { addedBytes ? 0 : wholeFileAnswers }
+    /// This attempt ended with a whole-file answer; returns the new streak.
+    func noteWholeFileAnswer() -> Int {
+        wholeFileAnswers = addedBytes ? 0 : min(wholeFileAnswers, ResumableDownloader.wholeFileFallbackAttempts - 1) + 1
+        return wholeFileAnswers
     }
 
     /// Progress display = authoritative done + the current attempts' in-flight overlay,
@@ -773,15 +1007,16 @@ private actor ChunkCoordinator {
         claimed.removeAll()
         displayInFlight.removeAll()
     }
-    func persistNow() { ResumableDownloader.persistSidecar(chunks, etag: etag, to: sidecarURL) }
+    func persistNow() { ResumableDownloader.persistSidecar(chunks, etag: etag, wholeFileAnswers: streak, to: sidecarURL) }
     var allDone: Bool { chunks.allSatisfy { $0.done >= $0.length } }
+    var hasProgress: Bool { chunks.contains { $0.done > 0 } }
 }
 
 /// Task-level delegate for the ONE-SHOT token-carrying requests (the validator HEAD and the
 /// safetensors-header range GETs): strips Authorization when a redirect leaves the original
 /// host — the same rule the two streaming delegates implement below. Stateless, so one shared
 /// instance serves every request; passed per-call via `URLSession.shared.data(for:delegate:)`.
-private final class AuthRedirectStripper: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class AuthRedirectStripper: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     static let shared = AuthRedirectStripper()
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
@@ -801,8 +1036,11 @@ private final class AuthRedirectStripper: NSObject, URLSessionTaskDelegate, @unc
 /// a full 200 body at a mid-file offset would corrupt the other workers' segments.
 private final class SegmentDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let partURL: URL
+    private let writeLength: Int64
+    private let totalSize: Int64
     private let writeOffset: Int64
     private let repoId: String
+    private let validator: String?
     private let onBytes: @Sendable (Int64) -> Void   // DISPLAY-ONLY flushes, every ~2 MB
     var continuation: CheckedContinuation<Void, Error>?
 
@@ -817,10 +1055,13 @@ private final class SegmentDelegate: NSObject, URLSessionDataDelegate, @unchecke
     private var unflushed: Int64 = 0
     private var earlyError: Error?
 
-    init(partURL: URL, writeOffset: Int64, repoId: String, onBytes: @escaping @Sendable (Int64) -> Void) {
+    init(partURL: URL, writeOffset: Int64, writeLength: Int64, totalSize: Int64, repoId: String, validator: String? = nil, onBytes: @escaping @Sendable (Int64) -> Void) {
         self.partURL = partURL
         self.writeOffset = writeOffset
+        self.writeLength = writeLength
+        self.totalSize = totalSize
         self.repoId = repoId
+        self.validator = validator
         self.onBytes = onBytes
     }
 
@@ -830,14 +1071,29 @@ private final class SegmentDelegate: NSObject, URLSessionDataDelegate, @unchecke
         let http = response as? HTTPURLResponse
         let code = http?.statusCode ?? 0
         guard code == 206 else {
-            earlyError = code == 200 ? ResumableDownloader.RangeUnsupported()
-                                     : ResumableDownloadError.http(code, repoId)
+            if code == 200 {
+                // Only a whole-file answer that is demonstrably this file (the If-Range ETag and
+                // the full length) shows that ranges are ignored; any other 200 - a proxy's own
+                // page - is treated like an ETag mismatch and never counts toward the fallback.
+                let sameFile = validator != nil && http?.value(forHTTPHeaderField: "ETag") == validator
+                    && response.expectedContentLength == totalSize
+                earlyError = sameFile ? ResumableDownloader.RangeUnsupported() : ResumableDownloader.ValidatorMismatch()
+            } else {
+                earlyError = ResumableDownloadError.http(code, repoId)
+            }
             completionHandler(.cancel)
             return
         }
-        let start = Self.contentRangeStart(http?.value(forHTTPHeaderField: "Content-Range"))
-        guard start < 0 || start == writeOffset else {   // wrong offset → do NOT write it
-            earlyError = ResumableDownloader.RangeUnsupported()
+        if let validator, http?.value(forHTTPHeaderField: "ETag") != validator {
+            earlyError = ResumableDownloader.ValidatorMismatch()
+            completionHandler(.cancel)
+            return
+        }
+        guard let range = HTTPByteRange(http?.value(forHTTPHeaderField: "Content-Range")),
+              range.start == writeOffset, range.end - range.start + 1 == writeLength,
+              range.total == totalSize,
+              response.expectedContentLength < 0 || response.expectedContentLength == writeLength else {
+            earlyError = ResumableDownloadError.incomplete(partURL.lastPathComponent)
             completionHandler(.cancel)
             return
         }
@@ -858,6 +1114,11 @@ private final class SegmentDelegate: NSObject, URLSessionDataDelegate, @unchecke
         // position never advanced past it) yet still count the bytes — a silent hole credited
         // as done. Once this attempt errored, drop everything.
         guard earlyError == nil else { return }
+        guard Int64(data.count) <= writeLength - bytesWritten else {
+            earlyError = ResumableDownloadError.incomplete(partURL.lastPathComponent)
+            dataTask.cancel()
+            return
+        }
         do {
             try handle?.write(contentsOf: data)
         } catch {
@@ -874,7 +1135,7 @@ private final class SegmentDelegate: NSObject, URLSessionDataDelegate, @unchecke
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        // fsync BEFORE the continuation resumes (crash-ordering, fix for the power-loss
+        // fsync BEFORE the continuation resumes (crash ordering against a power-loss
         // over-count): attemptEnded() — which runs strictly AFTER this resume and may persist
         // the sidecar — credits `bytesWritten` as done. The multi-MB data writes sit in the
         // page cache while the sidecar's atomic rename is tiny and commits first; after a
@@ -884,7 +1145,10 @@ private final class SegmentDelegate: NSObject, URLSessionDataDelegate, @unchecke
         // Runs on failure paths too — attemptEnded credits a failed attempt's bytes as well.
         // Cost: one fsync per segment attempt (~128 MB); the coordinator's 2 s persist
         // cadence is unchanged.
-        if bytesWritten > 0 { try? handle?.synchronize() }
+        if bytesWritten > 0 {
+            do { try handle?.synchronize() }
+            catch { earlyError = error; bytesWritten = 0 }
+        }
         try? handle?.close()
         handle = nil
         if unflushed > 0 { onBytes(unflushed); unflushed = 0 }   // last display flush (UI only)
@@ -892,6 +1156,8 @@ private final class SegmentDelegate: NSObject, URLSessionDataDelegate, @unchecke
             continuation?.resume(throwing: earlyError)
         } else if let error {
             continuation?.resume(throwing: error)
+        } else if bytesWritten != writeLength {
+            continuation?.resume(throwing: ResumableDownloadError.incomplete(partURL.lastPathComponent))
         } else {
             continuation?.resume(returning: ())
         }
@@ -914,14 +1180,6 @@ private final class SegmentDelegate: NSObject, URLSessionDataDelegate, @unchecke
         }
         completionHandler(req)
     }
-
-    /// Start byte of a "Content-Range: bytes START-END/TOTAL" header (-1 if absent/unparseable).
-    private static func contentRangeStart(_ header: String?) -> Int64 {
-        guard let header, let r = header.range(of: "bytes ") else { return -1 }
-        let rest = header[r.upperBound...]
-        guard let dash = rest.firstIndex(of: "-") else { return -1 }
-        return Int64(rest[rest.startIndex..<dash].trimmingCharacters(in: .whitespaces)) ?? -1
-    }
 }
 
 /// Streams an HTTP response body straight to a `.part` file (append on 206, truncate on 200).
@@ -930,8 +1188,10 @@ private final class SegmentDelegate: NSObject, URLSessionDataDelegate, @unchecke
 private final class StreamToFileDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let partURL: URL
     private let metaURL: URL   // revision-validator sidecar for the sequential .part
+    private let expectedSize: Int64
     private let requestedOffset: Int64
     private let repoId: String
+    private let validator: String?
     private let onFileBytes: @Sendable (Int64) -> Void
     var continuation: CheckedContinuation<Void, Error>?
 
@@ -939,13 +1199,17 @@ private final class StreamToFileDelegate: NSObject, URLSessionDataDelegate, @unc
     private var base: Int64 = 0
     private var received: Int64 = 0
     private var lastReported: Int64 = 0
+    /// Bytes of this attempt already synchronized and recorded as durable in the meta.
+    private var checkpointed: Int64 = 0
     private var earlyError: Error?
 
-    init(partURL: URL, metaURL: URL, requestedOffset: Int64, repoId: String, onFileBytes: @escaping @Sendable (Int64) -> Void) {
+    init(partURL: URL, metaURL: URL, requestedOffset: Int64, expectedSize: Int64, repoId: String, validator: String? = nil, onFileBytes: @escaping @Sendable (Int64) -> Void) {
         self.partURL = partURL
         self.metaURL = metaURL
         self.requestedOffset = requestedOffset
+        self.expectedSize = expectedSize
         self.repoId = repoId
+        self.validator = validator
         self.onFileBytes = onFileBytes
     }
 
@@ -953,20 +1217,23 @@ private final class StreamToFileDelegate: NSObject, URLSessionDataDelegate, @unc
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 206, requestedOffset > 0, let validator,
+           (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "ETag") != validator {
+            earlyError = ResumableDownloadError.incomplete(partURL.lastPathComponent)
+            completionHandler(.cancel)
+            return
+        }
         switch code {
         case 206:                       // partial — append, but TRUST the server's actual range start
-            let start = Self.contentRangeStart((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Range"))
-            if start < 0 || start == requestedOffset {
-                base = requestedOffset              // no/echoed header → resume at our requested offset
-                openHandle(truncate: false)
-            } else if start == 0 {                  // CDN sent the whole file as a 206 → start fresh
-                base = 0
-                openHandle(truncate: true)
-            } else {                                // 206 from a different offset → restart cleanly next attempt
+            guard let range = HTTPByteRange((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Range")),
+                  range.start == requestedOffset || range.start == 0,
+                  expectedSize <= 0 || (range.total == expectedSize && range.end == expectedSize - 1) else {
                 earlyError = ResumableDownloadError.incomplete(partURL.lastPathComponent)
                 completionHandler(.cancel)
                 return
             }
+            base = range.start
+            openHandle(truncate: base == 0)
         case 200:                       // full body (no range / server ignored it) — start fresh
             base = 0
             openHandle(truncate: true)
@@ -986,12 +1253,9 @@ private final class StreamToFileDelegate: NSObject, URLSessionDataDelegate, @unc
         // (base == 0: plain 200, or a CDN whole-file 206) overwrites with the new revision's
         // validator; a mid-file resume keeps the existing record — the bytes already on disk
         // are of THAT revision, and If-Range guaranteed this response matches it. "" is a
-        // real value: "server offered no validator" → later resumes proceed unvalidated
-        // instead of restart-looping.
+        // real value: "server offered no validator" → later attempts restart.
         if base == 0 || !FileManager.default.fileExists(atPath: metaURL.path) {
-            let http = response as? HTTPURLResponse
-            let validator = http?.value(forHTTPHeaderField: "ETag")
-                ?? http?.value(forHTTPHeaderField: "Last-Modified") ?? ""
+            let validator = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "ETag") ?? ""
             ResumableDownloader.storePartValidator(validator, to: metaURL)
         }
         completionHandler(.allow)
@@ -1001,6 +1265,11 @@ private final class StreamToFileDelegate: NSObject, URLSessionDataDelegate, @unc
         // Same guard as SegmentDelegate: data callbacks queued before a cancel landed must not
         // be written past a failed span — the resume-by-file-size logic would count the hole.
         guard earlyError == nil else { return }
+        guard expectedSize <= 0 || Int64(data.count) <= expectedSize - base - received else {
+            earlyError = ResumableDownloadError.incomplete(partURL.lastPathComponent)
+            dataTask.cancel()
+            return
+        }
         do {
             try handle?.write(contentsOf: data)
         } catch {                       // disk full / IO error — surface it, don't loop 6 silent retries
@@ -1009,10 +1278,30 @@ private final class StreamToFileDelegate: NSObject, URLSessionDataDelegate, @unc
             return
         }
         received += Int64(data.count)
+        // Periodic durability checkpoint: without it the .part counts only after
+        // didCompleteWithError, so a crash, force quit or power loss during the first
+        // attempt (usually the whole file) would restart it from zero. Same ordering as
+        // below: data fsync strictly before the meta that credits it.
+        if received - checkpointed >= ResumableDownloader.durableCheckpointBytes {
+            do { try recordDurableLength() } catch {
+                earlyError = error
+                dataTask.cancel()
+                return
+            }
+        }
         let cumulative = base + received
         if cumulative - lastReported >= 4_000_000 {   // throttle UI updates to ~every 4 MB
             lastReported = cumulative
             onFileBytes(cumulative)
+        }
+    }
+
+    private func recordDurableLength() throws {
+        try handle?.synchronize()
+        checkpointed = received
+        if let data = try? Data(contentsOf: metaURL),
+           let meta = try? JSONDecoder().decode(ResumableDownloader.PartMeta.self, from: data) {
+            ResumableDownloader.storePartValidator(meta.etag, length: base + received, to: metaURL)
         }
     }
 
@@ -1021,7 +1310,9 @@ private final class StreamToFileDelegate: NSObject, URLSessionDataDelegate, @unc
         // SIZE, and APFS can commit the size metadata before the cached data pages — a power
         // loss would then leave a zero-filled tail the next attempt counts as downloaded.
         // One fsync per attempt (before the size becomes authoritative) closes that.
-        if received > 0 { try? handle?.synchronize() }
+        if received > 0 {
+            do { try recordDurableLength() } catch { earlyError = error }
+        }
         try? handle?.close()
         handle = nil
         if let earlyError {
@@ -1060,13 +1351,5 @@ private final class StreamToFileDelegate: NSObject, URLSessionDataDelegate, @unc
         } else {
             _ = try? handle?.seekToEnd()
         }
-    }
-
-    /// Start byte of a "Content-Range: bytes START-END/TOTAL" header (-1 if absent/unparseable).
-    private static func contentRangeStart(_ header: String?) -> Int64 {
-        guard let header, let r = header.range(of: "bytes ") else { return -1 }
-        let rest = header[r.upperBound...]
-        guard let dash = rest.firstIndex(of: "-") else { return -1 }
-        return Int64(rest[rest.startIndex..<dash].trimmingCharacters(in: .whitespaces)) ?? -1
     }
 }

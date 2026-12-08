@@ -8,7 +8,7 @@ struct CustomStudio: Codable, Identifiable, Sendable {
     var icon: String      // SF Symbol name
 }
 
-/// Owns the user's own Library sections — create / rename / delete / persist. A section is a
+/// Owns the user's own Library sections — create / delete / persist. A section is a
 /// first-class thing (it persists even when empty, until explicitly deleted); its cards live in
 /// `CustomRecipeStore` keyed by this section's id.
 @MainActor
@@ -17,49 +17,41 @@ final class CustomStudioStore {
     static let shared = CustomStudioStore()
 
     private(set) var items: [CustomStudio] = []
-    private var fileURL: URL { AppPaths.customStudiosIndex }
-
-    init() {
-        // Per-record salvage + timestamped keep-3 quarantine (CustomStoreJSON.load, in
-        // CustomRecipeStore.swift) — the old whole-array decode wiped every section over one
-        // malformed record, and its single fixed-name backup was clobbered by the next event.
-        items = CustomStoreJSON.load([CustomStudio].self, from: fileURL, label: "custom-studios")
+    private var rawLastError: String?
+    private(set) var lastErrorMessage: L10n.Message?
+    var lastError: String? {
+        get { lastErrorMessage.map(L10n.tr) ?? rawLastError }
+        set { rawLastError = newValue; lastErrorMessage = nil }
     }
-
-    static func isCustom(_ id: String) -> Bool { id.hasPrefix("custom.studio.") }
-
-    /// Create a section, returning its new id.
-    @discardableResult
-    func add(title: String, icon: String = "folder") -> String {
-        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func setLastError(_ message: L10n.Message) { rawLastError = nil; lastErrorMessage = message }
+    private let fileURL: URL
+    private let checkpoint: (String) throws -> Void
+    init(fileURL: URL = AppPaths.customStudiosIndex, checkpoint: @escaping (String) throws -> Void = { _ in }) {
+        self.fileURL = fileURL; self.checkpoint = checkpoint
+        do { items = try StoredJSON.read([CustomStudio].self, at: fileURL, fallback: []).filter { Self.isCustom($0.id) } }
+        catch { setLastError(L10n.errorMessage(error)) }
+    }
+    static func isCustom(_ id: String) -> Bool { id.hasPrefix("custom.studio.") && StoredPath.isComponent(id) }
+    private func mutate(_ edit: (inout [CustomStudio]) throws -> Void) -> Bool {
+        do {
+            items = try StoredJSON.mutate(at: fileURL, fallback: [CustomStudio](), checkpoint: checkpoint) { records in
+                guard records.allSatisfy({ Self.isCustom($0.id) }) else { throw StoredJSON.Failure.invalidRecord }
+                try edit(&records); return []
+            }
+            lastError = nil; return true
+        } catch { setLastError(L10n.errorMessage(error)); return false }
+    }
+    @discardableResult func add(title: String, icon: String = "folder") -> String? {
+        let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let id = "custom.studio.\(UUID().uuidString)"
-        items.append(CustomStudio(id: id, title: t.isEmpty ? "My section" : t, icon: icon))
-        if !persist() { AppLog.error("Custom section NOT saved (write failed) — lost on relaunch: \(t.prefix(40))") }
+        guard mutate({ $0.append(CustomStudio(id: id, title: text.isEmpty ? L10n.tr("My section") : text, icon: icon)) }) else { return nil }
         return id
     }
-
-    func rename(_ id: String, to title: String) {
-        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
-        items[i].title = title
-        persist()
-    }
-
-    func remove(_ id: String) {
-        items.removeAll { $0.id == id }
-        if !persist() { AppLog.error("Custom section removal not persisted — it may reappear on relaunch") }
-    }
-
-    func reset() { items = [] }
+    @discardableResult func remove(_ id: String) -> Bool { mutate { $0.removeAll { $0.id == id } } }
 
     /// The sections as `LibraryStudio`s for the Library selector (green, medium priority).
     var asStudios: [LibraryStudio] {
         items.map { LibraryStudio(id: $0.id, title: $0.title, badge: .green, icon: $0.icon, priority: .med) }
     }
 
-    @discardableResult
-    private func persist() -> Bool {
-        guard let data = try? JSONEncoder().encode(items) else { return false }
-        do { try data.write(to: fileURL, options: .atomic); return true }
-        catch { return false }
-    }
 }

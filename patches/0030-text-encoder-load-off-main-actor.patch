@@ -1,0 +1,45 @@
+diff --git a/Sources/FluxTextEncoders/FluxTextEncoders.swift b/Sources/FluxTextEncoders/FluxTextEncoders.swift
+index 96fb1ab..d9dd7de 100644
+--- a/Sources/FluxTextEncoders/FluxTextEncoders.swift
++++ b/Sources/FluxTextEncoders/FluxTextEncoders.swift
+@@ -19,6 +19,22 @@ import CoreGraphics
+ import AppKit
+ #endif
+ 
++// MARK: - Off-main model loading
++
++/// Hands a freshly loaded model, which nothing else references yet, back to the caller.
++private struct LoadedModel<Value>: @unchecked Sendable {
++    let value: Value
++}
++
++/// Runs a blocking model load (file read plus eager evaluation) on a background thread so
++/// the calling actor, the main actor for the public load APIs, stays responsive. The caller
++/// assigns the result after the await, on its own actor.
++private func loadOffMainActor<Value>(_ load: @escaping @Sendable () async throws -> Value) async throws -> Value {
++    try await Task.detached(priority: Task.currentPriority) {
++        LoadedModel(value: try await load())
++    }.value.value
++}
++
+ // MARK: - Public API
+ 
+ /// Main interface for FLUX.2 text encoder operations
+@@ -203,7 +219,7 @@ public final class FluxTextEncoders: @unchecked Sendable {
+ 
+         // Load Qwen3 model
+         FluxDebug.log("[Klein] Loading model weights...")
+-        qwen3Model = try Qwen3ForCausalLM.load(from: modelPath)
++        qwen3Model = try await loadOffMainActor { try Qwen3ForCausalLM.load(from: modelPath) }
+         FluxDebug.log("[Klein] Model weights loaded successfully")
+ 
+         // CRITICAL: Limit GPU cache to prevent memory accumulation during repeated inference
+@@ -407,7 +423,7 @@ public final class FluxTextEncoders: @unchecked Sendable {
+         FluxDebug.log("[Qwen3.5] Loading VLM...")
+ 
+         Memory.cacheLimit = 512 * 1024 * 1024
+-        qwen35VLM = try await Qwen35VLM.load(from: modelPath)
++        qwen35VLM = try await loadOffMainActor { try await Qwen35VLM.load(from: modelPath) }
+ 
+         FluxDebug.log("[Qwen3.5] VLM loaded successfully")
+     }

@@ -1,0 +1,150 @@
+diff --git a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+--- a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
++++ b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+@@ -38,7 +38,9 @@
+     /// Note: Flux.2 I2I uses conditioning mode (not noise-injection like SD).
+     /// Reference images provide visual context through transformer attention.
+     /// The model always denoises from pure noise while attending to reference tokens.
+-    case imageToImage(images: [CGImage])
++    /// Optional grayscale mask: white edits, black preserves the first (and only) source.
++    /// Latent preservation is not pixel preservation; callers must composite after decode.
++    case imageToImage(images: [CGImage], mask: CGImage? = nil)
+ }
+ 
+ /// Progress callback for generation (currentStep, totalSteps)
+@@ -789,6 +791,14 @@
+         onProgress: Flux2ProgressCallback?,
+         onCheckpoint: Flux2CheckpointCallback?
+     ) async throws -> Flux2GenerationResult {
++        if case .imageToImage(let images, let mask) = mode, let mask {
++            guard images.count == 1, (model == .klein4B || model == .klein9B),
++                  images[0].width == mask.width, images[0].height == mask.height,
++                  mask.bitsPerPixel == 8, mask.colorSpace?.model == .monochrome,
++                  !upsamplePrompt else {
++                throw Flux2Error.invalidConfiguration("Masked editing requires a single source, grayscale mask and distilled Klein; prompt upsampling must be off")
++            }
++        }
+         // Validate dimensions
+         let (validHeight, validWidth) = LatentUtils.validateDimensions(
+             height: height,
+@@ -919,7 +929,7 @@
+ 
+             switch model {
+             case .dev:
+-                if upsamplePrompt, case .imageToImage(let images) = mode {
++                if upsamplePrompt, case .imageToImage(let images, _) = mode {
+                     // Use VLM to analyze reference images and enhance prompt
+                     Flux2Debug.log("Using vision-based prompt upsampling for I2I with \(images.count) image(s)")
+                     let enhancedPrompt = try await textEncoder!.upsamplePromptWithImages(enrichedPrompt, images: images)
+@@ -936,7 +946,7 @@
+             case .klein4B, .klein4BBase, .klein9B, .klein9BBase, .klein9BKV:
+                 // Klein I2I with upsampling: load Mistral VLM temporarily to see reference images
+                 // This matches the official flux2 implementation which loads Mistral for Klein I2I upsampling
+-                if upsamplePrompt, case .imageToImage(let images) = mode {
++                if upsamplePrompt, case .imageToImage(let images, _) = mode {
+                     Flux2Debug.log("Klein I2I with upsampling: using Mistral VLM to analyze reference images...")
+ 
+                     // Step 1: Unload Qwen3 (already loaded by loadTextEncoder) to free memory for Mistral
+@@ -1017,7 +1027,7 @@
+             )
+             Flux2Debug.log("Generated patchified latents: \(patchifiedLatents.shape)")
+ 
+-        case .imageToImage(let images):
++        case .imageToImage(let images, let editMask):
+             // === FLUX.2 IMAGE-TO-IMAGE MODE ===
+             // Flux.2 uses CONDITIONING mode for all I2I:
+             // - Reference images are encoded and concatenated as context
+@@ -1045,6 +1055,32 @@
+             var packedOutputLatents = LatentUtils.packPatchifiedToSequence(patchifiedLatents)
+             eval(packedOutputLatents)
+             let outputSeqLen = packedOutputLatents.shape[1]
++
++            // Flow-matching inpaint: restore the source at the NEXT noise level after
++            // every Euler step (including sigma=0 on the final step). The same fixed
++            // noise is reused; ordinary I2I remains unchanged when mask is nil.
++            let editNoise = packedOutputLatents
++            var editSource: MLXArray?
++            var editWeights: MLXArray?
++            if let editMask {
++                // At an unchanged reference size these are already the deterministic,
++                // normalized source tokens. Avoid a second VAE pass and its workspace.
++                if images[0].width == validWidth, images[0].height == validHeight,
++                   validWidth.isMultiple(of: 32), validHeight.isMultiple(of: 32),
++                   validWidth * validHeight <= 1024 * 1024 {
++                    editSource = referenceLatents
++                } else {
++                    let source = preprocessImageForVAE(images[0], targetHeight: validHeight, targetWidth: validWidth)
++                    let encoded = vae!.encode(source, samplePosterior: false)
++                    let normalized = LatentUtils.normalizeLatentsWithBatchNorm(
++                        LatentUtils.packLatentsToPatchified(encoded),
++                        runningMean: vae!.batchNormRunningMean, runningVar: vae!.batchNormRunningVar)
++                    editSource = LatentUtils.packPatchifiedToSequence(normalized)
++                }
++                editWeights = try Flux2Inpaint.maskWeights(editMask, width: validWidth / 16, height: validHeight / 16)
++                eval(editSource!, editWeights!)
++                MemoryConfig.clearCache()
++            }
+             Flux2Debug.log("Output sequence length: \(outputSeqLen)")
+ 
+             // Generate position IDs for output and text
+@@ -1222,6 +1258,11 @@
+                     timestep: sigma,
+                     sample: packedOutputLatents
+                 )
++                if let editSource, let editWeights {
++                    packedOutputLatents = Flux2Inpaint.restoreOutside(
++                        sample: packedOutputLatents, source: editSource, noise: editNoise,
++                        mask: editWeights, nextSigma: scheduler.sigmas[stepIdx + 1])
++                }
+                 eval(packedOutputLatents)
+ 
+                 // MEMORY OPTIMIZATION: Periodic cache clearing to prevent memory buildup
+@@ -1873,4 +1914,3 @@
+         return missing
+     }
+ }
+-
+diff --git a/Sources/Flux2Core/Pipeline/Flux2Inpaint.swift b/Sources/Flux2Core/Pipeline/Flux2Inpaint.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/Flux2Core/Pipeline/Flux2Inpaint.swift
+@@ -0,0 +1,39 @@
++import Foundation
++import CoreGraphics
++import MLX
++
++/// Flow-matching source restoration, as used by Diffusers' Klein inpaint pipeline.
++/// This constrains latent context; exact preservation requires a final pixel composite.
++public enum Flux2Inpaint {
++    public static func restoreOutside(sample: MLXArray, source: MLXArray, noise: MLXArray,
++                                      mask: MLXArray, nextSigma: Float) -> MLXArray {
++        let background = (1 - nextSigma) * source + nextSigma * noise
++        return mask * sample + (1 - mask) * background
++    }
++
++    /// Half-pixel bilinear sampling, row-major [1, H*W, 1], broadcast across channels.
++    /// Grayscale 255 edits; 0 keeps the source. No image-coordinate vertical flip.
++    public static func maskWeights(_ mask: CGImage, width: Int, height: Int) throws -> MLXArray {
++        guard width > 0, height > 0, width <= 256, height <= 256,
++              mask.bitsPerPixel == 8, mask.colorSpace?.model == .monochrome,
++              let data = mask.dataProvider?.data, let bytes = CFDataGetBytePtr(data),
++              CFDataGetLength(data) >= mask.bytesPerRow * mask.height else {
++            throw Flux2Error.invalidConfiguration("Invalid grayscale edit mask")
++        }
++        var values = [Float](repeating: 0, count: width * height)
++        for y in 0..<height {
++            let sy = max(0, min(Double(mask.height - 1), (Double(y) + 0.5) * Double(mask.height) / Double(height) - 0.5))
++            let y0 = Int(sy), y1 = min(mask.height - 1, Int(sy) + 1)
++            let fy = Float(sy - Double(y0))
++            for x in 0..<width {
++                let sx = max(0, min(Double(mask.width - 1), (Double(x) + 0.5) * Double(mask.width) / Double(width) - 0.5))
++                let x0 = Int(sx), x1 = min(mask.width - 1, Int(sx) + 1)
++                let fx = Float(sx - Double(x0))
++                let a = Float(bytes[y0 * mask.bytesPerRow + x0]) * (1 - fx) + Float(bytes[y0 * mask.bytesPerRow + x1]) * fx
++                let b = Float(bytes[y1 * mask.bytesPerRow + x0]) * (1 - fx) + Float(bytes[y1 * mask.bytesPerRow + x1]) * fx
++                values[y * width + x] = (a * (1 - fy) + b * fy) / 255
++            }
++        }
++        return MLXArray(values).reshaped([1, height * width, 1])
++    }
++}

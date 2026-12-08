@@ -1,0 +1,208 @@
+diff --git a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+index 8026c1d..3b410e4 100644
+--- a/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
++++ b/Sources/Flux2Core/Pipeline/Flux2Pipeline.swift
+@@ -1818,24 +1818,43 @@ public class Flux2Pipeline: @unchecked Sendable {
+             let bytesPerRow = bytesPerPixel * targetWidth
+             var pixelData = [UInt8](repeating: 0, count: targetHeight * bytesPerRow)
+ 
+-            guard let context = CGContext(
+-                data: &pixelData,
+-                width: targetWidth,
+-                height: targetHeight,
+-                bitsPerComponent: 8,
+-                bytesPerRow: bytesPerRow,
+-                space: CGColorSpaceCreateDeviceRGB(),
+-                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+-            ) else {
++            // The context draws into pixelData, whose address is valid only inside
++            // withUnsafeMutableBytes; the resized image then owns a copy of the bytes.
++            let drawn = pixelData.withUnsafeMutableBytes { buffer -> Bool in
++                guard let context = CGContext(
++                    data: buffer.baseAddress,
++                    width: targetWidth,
++                    height: targetHeight,
++                    bitsPerComponent: 8,
++                    bytesPerRow: bytesPerRow,
++                    space: CGColorSpaceCreateDeviceRGB(),
++                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
++                ) else { return false }
++
++                // High quality interpolation
++                context.interpolationQuality = .high
++                context.draw(image, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
++                return true
++            }
++            guard drawn else {
+                 Flux2Debug.log("Failed to create resize context")
+                 return MLXRandom.normal([1, 3, targetHeight, targetWidth])
+             }
+ 
+-            // High quality interpolation
+-            context.interpolationQuality = .high
+-            context.draw(image, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+-
+-            guard let resized = context.makeImage() else {
++            guard let provider = CGDataProvider(data: Data(pixelData) as CFData),
++                  let resized = CGImage(
++                    width: targetWidth,
++                    height: targetHeight,
++                    bitsPerComponent: 8,
++                    bitsPerPixel: 8 * bytesPerPixel,
++                    bytesPerRow: bytesPerRow,
++                    space: CGColorSpaceCreateDeviceRGB(),
++                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
++                    provider: provider,
++                    decode: nil,
++                    shouldInterpolate: false,
++                    intent: .defaultIntent
++                  ) else {
+                 Flux2Debug.log("Failed to create resized image")
+                 return MLXRandom.normal([1, 3, targetHeight, targetWidth])
+             }
+@@ -1918,20 +1937,25 @@ public class Flux2Pipeline: @unchecked Sendable {
+         let bytesPerRow = bytesPerPixel * width
+         var pixelData = [UInt8](repeating: 0, count: height * bytesPerRow)
+ 
+-        guard let context = CGContext(
+-            data: &pixelData,
+-            width: width,
+-            height: height,
+-            bitsPerComponent: 8,
+-            bytesPerRow: bytesPerRow,
+-            space: CGColorSpaceCreateDeviceRGB(),
+-            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+-        ) else {
++        // Keep the buffer address valid for the whole draw.
++        let drawn = pixelData.withUnsafeMutableBytes { buffer -> Bool in
++            guard let context = CGContext(
++                data: buffer.baseAddress,
++                width: width,
++                height: height,
++                bitsPerComponent: 8,
++                bytesPerRow: bytesPerRow,
++                space: CGColorSpaceCreateDeviceRGB(),
++                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
++            ) else { return false }
++
++            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
++            return true
++        }
++        guard drawn else {
+             return MLXRandom.normal([1, 3, height, width])
+         }
+ 
+-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+-
+         var floatData = [Float](repeating: 0, count: height * width * 3)
+         for y in 0..<height {
+             for x in 0..<width {
+diff --git a/Sources/Flux2Core/Training/Data/LatentCache.swift b/Sources/Flux2Core/Training/Data/LatentCache.swift
+index 22494df..432a34d 100644
+--- a/Sources/Flux2Core/Training/Data/LatentCache.swift
++++ b/Sources/Flux2Core/Training/Data/LatentCache.swift
+@@ -491,16 +491,19 @@ public final class LatentCache: @unchecked Sendable {
+         let bytesPerRow = width * 4
+         var pixelData = [UInt8](repeating: 0, count: height * bytesPerRow)
+ 
+-        let context = CGContext(
+-            data: &pixelData,
+-            width: width,
+-            height: height,
+-            bitsPerComponent: 8,
+-            bytesPerRow: bytesPerRow,
+-            space: CGColorSpaceCreateDeviceRGB(),
+-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+-        )!
+-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
++        // Keep the buffer address valid for the whole draw.
++        pixelData.withUnsafeMutableBytes { buffer in
++            let context = CGContext(
++                data: buffer.baseAddress,
++                width: width,
++                height: height,
++                bitsPerComponent: 8,
++                bytesPerRow: bytesPerRow,
++                space: CGColorSpaceCreateDeviceRGB(),
++                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
++            )!
++            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
++        }
+ 
+         // Extract RGB (skip alpha), normalize to [0, 1]
+         var floatData = [Float](repeating: 0, count: height * width * 3)
+diff --git a/Sources/Flux2Core/Training/LoRATrainingHelper.swift b/Sources/Flux2Core/Training/LoRATrainingHelper.swift
+index 8372db8..733e4f6 100644
+--- a/Sources/Flux2Core/Training/LoRATrainingHelper.swift
++++ b/Sources/Flux2Core/Training/LoRATrainingHelper.swift
+@@ -356,17 +356,20 @@ public final class LoRATrainingHelper: @unchecked Sendable {
+ 
+         // Create bitmap context
+         var pixelData = [UInt8](repeating: 0, count: width * height * 4)
+-        let context = CGContext(
+-            data: &pixelData,
+-            width: width,
+-            height: height,
+-            bitsPerComponent: 8,
+-            bytesPerRow: width * 4,
+-            space: CGColorSpaceCreateDeviceRGB(),
+-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+-        )!
+-
+-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
++        // Keep the buffer address valid for the whole draw.
++        pixelData.withUnsafeMutableBytes { buffer in
++            let context = CGContext(
++                data: buffer.baseAddress,
++                width: width,
++                height: height,
++                bitsPerComponent: 8,
++                bytesPerRow: width * 4,
++                space: CGColorSpaceCreateDeviceRGB(),
++                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
++            )!
++
++            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
++        }
+ 
+         // Convert to Float32 and normalize to [-1, 1]
+         var floatData = [Float](repeating: 0, count: width * height * 3)
+diff --git a/Sources/FluxTextEncoders/Vision/ImageProcessor.swift b/Sources/FluxTextEncoders/Vision/ImageProcessor.swift
+index 8e51670..c2d25fd 100644
+--- a/Sources/FluxTextEncoders/Vision/ImageProcessor.swift
++++ b/Sources/FluxTextEncoders/Vision/ImageProcessor.swift
+@@ -184,19 +184,22 @@ public class ImageProcessor {
+         // This matches Python PIL behavior which reads raw pixel values
+         let colorSpace = cgImage.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+ 
+-        guard let context = CGContext(
+-            data: &pixelData,
+-            width: width,
+-            height: height,
+-            bitsPerComponent: 8,
+-            bytesPerRow: bytesPerRow,
+-            space: colorSpace,
+-            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+-        ) else {
+-            throw ImageProcessorError.contextCreationFailed
+-        }
++        // Keep the buffer address valid for the whole draw.
++        try pixelData.withUnsafeMutableBytes { buffer in
++            guard let context = CGContext(
++                data: buffer.baseAddress,
++                width: width,
++                height: height,
++                bitsPerComponent: 8,
++                bytesPerRow: bytesPerRow,
++                space: colorSpace,
++                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
++            ) else {
++                throw ImageProcessorError.contextCreationFailed
++            }
+ 
+-        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
++            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
++        }
+ 
+         // Convert RGBA UInt8 to RGB Float using vDSP (vectorized SIMD operations)
+         var floatPixels = [Float](repeating: 0, count: pixelCount * 3)

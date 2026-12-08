@@ -1,9 +1,9 @@
 import SwiftUI
 import AppKit
 
-/// Per-image caption editor, shown as a sheet over the workshop. Mirrors FluxForge's caption
-/// navigator: a large preview, an editable caption, char count + position, ⌘[ / ⌘] navigation,
-/// per-image VLM caption, "use as reference", remove and reveal-in-Finder. Captions are stored
+/// Per-image caption editor, shown in its own window over the workshop: a large preview, an editable
+/// caption, char count + position, ⌘[ / ⌘] navigation, per-image VLM caption,
+/// "use as reference", remove and reveal-in-Finder. Captions are stored
 /// BARE — the trigger word is prepended by the engine at train time, never typed here.
 struct CaptionEditorView: View {
     @Bindable var vm: TrainingViewModel
@@ -11,7 +11,7 @@ struct CaptionEditorView: View {
     @Binding var index: Int
     let onClose: () -> Void
 
-    @State private var draft: String = ""
+    @State private var captionDraft = TrainingCaptionDraft()
     @State private var preview: NSImage?
     @FocusState private var captionFocused: Bool
     // Whether the batch that's currently running belongs to THIS workshop — remembered at batch
@@ -38,25 +38,28 @@ struct CaptionEditorView: View {
                 content
             } else {
                 Spacer()
-                Text("No image").font(.fx(13)).foregroundStyle(Color.fxText3)
+                Text(L10n.tr("No image")).font(.fx(13)).foregroundStyle(Color.fxText3)
                 Spacer()
             }
             Divider().overlay(Color.fxBorder)
             footer
         }
-        .frame(width: 640, height: 560)
-        .background(Color.fxBg)
+        .frame(minWidth: 520, minHeight: 440, maxHeight: .infinity)
+        .fxPageBackground()
         .onAppear {
             syncForCurrentImage()
-            batchWasHere = captioningHere   // sheet opened while our batch was already running
+            batchWasHere = captioningHere   // editor opened while our batch was already running
         }
-        .onChange(of: index) { _, _ in syncForCurrentImage() }
+        .onDisappear { saveDraft(); preview = nil }
+        .onChange(of: current?.id) { _, _ in
+            saveDraft()
+            syncForCurrentImage()
+        }
         // Preview decode keyed to the CURRENT image (same idiom as GalleryView's `.task(id:)`
-        // cells). This used to be a fire-and-forget Task per ‹ › press — last-decode-wins, so
-        // rapid navigation could land a slow decode of image N under image N+1's caption.
-        // `.task(id:)` cancels the previous decode on every id change; the isCancelled guard
-        // covers the decoder not being cancellation-aware (the await still returns a stale image
-        // after cancellation — it just must not be assigned).
+        // cells): `.task(id:)` cancels the previous decode on every id change, so rapid ‹ ›
+        // navigation can't land a slow decode of image N under image N+1's caption. The
+        // isCancelled guard covers the decoder not being cancellation-aware (the await still
+        // returns a stale image after cancellation — it just must not be assigned).
         .task(id: current?.id) {
             preview = nil
             guard let cur = current, let url = workshop?.imageURL(cur) else { return }
@@ -73,14 +76,14 @@ struct CaptionEditorView: View {
                 if batchWasHere { saveDraft() }
             } else if batchWasHere {
                 batchWasHere = false
-                draft = current?.caption ?? ""   // refresh with the model's text
+                captionDraft.text = current?.caption ?? ""   // refresh with the model's text
             }
         }
         // Live fill during a batch job: each caption is committed the moment the VLM finishes that
         // image — show it right away. Safe: the editor is disabled (read-only) while THIS
         // workshop's batch runs, so this can never clobber a manual edit in progress.
         .onChange(of: current?.caption) { _, newValue in
-            if captioningHere { draft = newValue ?? "" }
+            if captioningHere { captionDraft.text = newValue ?? "" }
         }
     }
 
@@ -88,19 +91,19 @@ struct CaptionEditorView: View {
 
     private var header: some View {
         HStack(spacing: 12) {
-            Text("Caption").font(.fx(14, weight: .semibold)).foregroundStyle(Color.fxText)
+            Text(L10n.tr("Caption")).font(.fx(14, weight: .semibold)).foregroundStyle(Color.fxText)
             if !images.isEmpty {
-                Text("Image \(index + 1) of \(images.count)")
+                Text(L10n.tr("Image \(index + 1) of \(images.count)"))
                     .font(.fxMono(11)).foregroundStyle(Color.fxText3)
             }
             Spacer()
-            navButton("chevron.left", "[", help: "Previous image (⌘[)") { go(to: index - 1) }
+            navButton("chevron.left", "[", help: L10n.tr("Previous image (⌘[)")) { go(to: index - 1) }
                 .disabled(index <= 0)
-            navButton("chevron.right", "]", help: "Next image (⌘])") { go(to: index + 1) }
+            navButton("chevron.right", "]", help: L10n.tr("Next image (⌘])")) { go(to: index + 1) }
                 .disabled(index >= images.count - 1)
             Button { saveDraft(); onClose() } label: { Image(systemName: "xmark") }
                 .buttonStyle(FxIconButtonStyle())
-                .help("Close (saves the caption)")
+                .help(L10n.tr("Close (saves the caption)"))
                 .keyboardShortcut(.cancelAction)
         }
         .padding(.horizontal, 16).padding(.vertical, 12)
@@ -116,34 +119,43 @@ struct CaptionEditorView: View {
     // MARK: Content
 
     private var content: some View {
-        HStack(alignment: .top, spacing: 16) {
+        GeometryReader { geometry in
+            let wide = geometry.size.width >= 850
+            let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 16))
+                              : AnyLayout(VStackLayout(spacing: 12))
+            layout {
             // Preview
             Rectangle().fill(Color.fxInset)
                 .overlay {
                     if let preview {
-                        Image(nsImage: preview).resizable().scaledToFit()
+                        ZoomableImageViewport(imageSize: preview.viewportPixelSize) { size in
+                            Image(nsImage: preview).resizable().interpolation(.high)
+                                .frame(width: size.width, height: size.height)
+                        }
+                        .id(current?.id)
                     } else {
                         ProgressView().controlSize(.small)
                     }
                 }
-                .frame(width: 280, height: 280)
+                .frame(minHeight: 160, maxHeight: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.fxBorder, lineWidth: 1))
 
             // Caption editor + per-image actions
+            ScrollView {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("Caption").fxLabel()
+                    Text(L10n.tr("Caption")).fxLabel()
                     Spacer()
-                    Text("\(draft.count) chars").font(.fxMono(10)).foregroundStyle(Color.fxText3)
+                    Text(L10n.tr("\(captionDraft.text.count) chars")).font(.fxMono(10)).foregroundStyle(Color.fxText3)
                 }
                 ZStack(alignment: .topLeading) {
-                    if draft.isEmpty {
-                        Text("Describe what this image shows…")
+                    if captionDraft.text.isEmpty {
+                        Text(L10n.tr("Describe what this image shows…"))
                             .font(.fx(12)).foregroundStyle(Color.fxText3.opacity(0.8))
                             .padding(.horizontal, 10).padding(.vertical, 8).allowsHitTesting(false)
                     }
-                    TextEditor(text: $draft)
+                    TextEditor(text: $captionDraft.text)
                         .font(.fx(12)).foregroundStyle(Color.fxText)
                         .scrollContentBackground(.hidden)
                         .padding(.horizontal, 6).padding(.vertical, 4)
@@ -161,7 +173,7 @@ struct CaptionEditorView: View {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "sparkles")
-                            Text(captioningHere ? "Captioning…" : "Caption this image")
+                            Text(captioningHere ? L10n.tr("Captioning…") : L10n.tr("Caption this image"))
                         }
                     }
                     .buttonStyle(FxSecondaryButtonStyle(height: 30, accentText: true))
@@ -169,21 +181,25 @@ struct CaptionEditorView: View {
                     // can't run at all while a training holds the engine — disable instead of erroring.
                     .disabled(vm.captioning || vm.importing || vm.isTrainingActive)
                     .help(vm.isTrainingActive
-                          ? "The vision model can't run while a training is active — use Auto-caption in the workshop to queue a job instead."
-                          : "Caption this image with the vision model")
+                          ? L10n.tr("The vision model can't run while a training is active — use Auto-caption in the workshop to queue a job instead.")
+                          : L10n.tr("Caption this image with the vision model"))
 
                     Spacer()
                 }
 
-                Text("Type the description of the scene — environment, pose/angle, lighting. Leave the trigger word out; it's added automatically when you train.")
+                Text(L10n.tr("Type the description of the scene — environment, pose/angle, lighting. Leave the trigger word out; it's added automatically when you train."))
                     .font(.fx(11)).foregroundStyle(Color.fxText3)
                     .fixedSize(horizontal: false, vertical: true).lineSpacing(2)
 
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(width: wide ? 320 : nil)
+            .frame(maxHeight: wide ? .infinity : 230)
+            }
+            .padding(16)
         }
-        .padding(16)
     }
 
     // MARK: Footer
@@ -193,24 +209,24 @@ struct CaptionEditorView: View {
             Button { if let cur = current { vm.toggleReference(cur, in: workshopID) } } label: {
                 HStack(spacing: 6) {
                     Image(systemName: isReference ? "star.fill" : "star")
-                    Text(isReference ? "Reference" : "Set as reference")
+                    Text(isReference ? L10n.tr("Reference") : L10n.tr("Set as reference"))
                 }
             }
             .buttonStyle(FxGhostButtonStyle(height: 30, accentText: isReference))
-            .help("The reference image is used to evaluate how a training turned out. It is not a training image by itself.")
+            .help(L10n.tr("The reference image is used to evaluate how a training turned out. It is not a training image by itself."))
 
             Button { revealInFinder() } label: {
-                HStack(spacing: 6) { Image(systemName: "folder"); Text("Show in Finder") }
+                HStack(spacing: 6) { Image(systemName: "folder"); Text(L10n.tr("Show in Finder")) }
             }
             .buttonStyle(FxGhostButtonStyle(height: 30))
 
             Spacer()
 
             Button(role: .destructive) { removeCurrent() } label: {
-                HStack(spacing: 6) { Image(systemName: "trash"); Text("Remove") }
+                HStack(spacing: 6) { Image(systemName: "trash"); Text(L10n.tr("Remove")) }
             }
             .buttonStyle(FxGhostButtonStyle(height: 30))
-            .help("Remove this image from the workshop")
+            .help(L10n.tr("Remove this image from the workshop"))
         }
         .padding(.horizontal, 16).padding(.vertical, 12)
     }
@@ -218,21 +234,18 @@ struct CaptionEditorView: View {
     // MARK: Actions
 
     private func syncForCurrentImage() {
-        // The index may be stale if images changed between opening the sheet and this run — clamp it.
+        // The index may be stale if images changed between opening the editor and this run — clamp it.
         if !images.isEmpty, index < 0 || index >= images.count {
             index = min(max(0, index), images.count - 1)
         }
-        draft = current?.caption ?? ""
+        captionDraft.select(current)
         // The preview decode lives in the body's `.task(id: current?.id)` — NOT here — so each
         // navigation cancels the previous decode instead of racing it (wrong-image-under-caption).
     }
 
     private func saveDraft() {
-        guard let cur = current else { return }
-        // Only write if the user actually changed it (avoids stamping .manual over an AI/sidecar source).
-        if draft != cur.caption {
-            vm.setCaption(draft, for: cur.id, in: workshopID, source: .manual)
-        }
+        guard let change = captionDraft.pendingSave(in: images) else { return }
+        vm.setCaption(change.text, for: change.id, in: workshopID, source: .manual)
     }
 
     private func go(to newIndex: Int) {
@@ -244,6 +257,7 @@ struct CaptionEditorView: View {
     private func removeCurrent() {
         guard let cur = current else { return }
         let wasLast = images.count <= 1
+        captionDraft.discard()
         vm.removeImage(cur, from: workshopID)
         if wasLast { onClose(); return }
         // Land on a still-valid neighbour. removeImage persists asynchronously, so images.count is

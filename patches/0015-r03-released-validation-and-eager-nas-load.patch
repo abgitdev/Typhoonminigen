@@ -1,0 +1,1132 @@
+diff --git a/Sources/Flux2Core/Loading/WeightLoader.swift b/Sources/Flux2Core/Loading/WeightLoader.swift
+--- a/Sources/Flux2Core/Loading/WeightLoader.swift
++++ b/Sources/Flux2Core/Loading/WeightLoader.swift
+@@ -26,9 +26,13 @@
+ 
+         for filename in safetensorFiles {
+             let filePath = "\(modelPath)/\(filename)"
+-            let weights = try loadArrays(url: URL(fileURLWithPath: filePath))
+-
+-            for (key, value) in weights {
++            let weights = try loadArrays(url: URL(fileURLWithPath: filePath), stream: .cpu)
++
++            // Safetensor payloads are lazy CPU file reads. Finish each read before
++            // later GPU mapping/conversion can wait on the original NAS file.
++            for key in weights.keys.sorted() {
++                guard let value = weights[key] else { continue }
++                eval(value)
+                 allWeights[key] = value
+             }
+ 
+@@ -244,11 +248,15 @@
+         // Progressive removal from `mapped` avoids holding both dicts simultaneously.
+         var converted: [String: MLXArray] = [:]
+         var convertedCount = 0
+-        let mappedKeys = Array(mapped.keys)
++        let mappedKeys = mapped.keys.sorted()
+         for key in mappedKeys {
+             guard let value = mapped.removeValue(forKey: key) else { continue }
+             if value.dtype == .bfloat16 {
+-                converted[key] = value.asType(.float16)
++                // Materialize one cast before retaining it and advancing to the
++                // next weight, releasing its lazy source graph progressively.
++                let convertedValue = value.asType(.float16)
++                eval(convertedValue)
++                converted[key] = convertedValue
+                 convertedCount += 1
+             } else {
+                 converted[key] = value
+diff --git a/Sources/Flux2Core/Training/Control/TrainingController.swift b/Sources/Flux2Core/Training/Control/TrainingController.swift
+--- a/Sources/Flux2Core/Training/Control/TrainingController.swift
++++ b/Sources/Flux2Core/Training/Control/TrainingController.swift
+@@ -70,6 +70,10 @@
+     /// Called when validation images are generated
+     func trainingValidationCompleted(step: Int, images: [URL])
+ 
++    /// Called before inference work, after the session has released its training model.
++    /// A nil step denotes the fresh, no-LoRA baseline.
++    func trainingPreviewWillStart(step: Int?)
++
+     /// Called when training completes or fails
+     func trainingFinished(success: Bool, message: String)
+ 
+@@ -88,6 +92,7 @@
+     func trainingStepCompleted(step: Int, totalSteps: Int, loss: Float) {}
+     func trainingCheckpointSaved(step: Int, path: URL) {}
+     func trainingValidationCompleted(step: Int, images: [URL]) {}
++    func trainingPreviewWillStart(step: Int?) {}
+     func trainingFinished(success: Bool, message: String) {}
+     func trainingPaused(atStep: Int) {}
+     func trainingResumed(atStep: Int) {}
+@@ -307,13 +312,17 @@
+         notifyObservers { $0.trainingValidationCompleted(step: step, images: images) }
+     }
+ 
++    public func notifyPreviewWillStart(step: Int?) {
++        notifyObservers { $0.trainingPreviewWillStart(step: step) }
++    }
++
+     public func notifyWarning(_ code: String) {
+         notifyObservers { $0.trainingWarning(code) }
+     }
+ 
+     /// Notify training finished
+-    public func notifyFinished(success: Bool, message: String) {
+-        setStatus(success ? .completed : .failed)
++    public func notifyFinished(success: Bool, message: String, cancelled: Bool = false) {
++        setStatus(cancelled ? .cancelled : (success ? .completed : .failed))
+         notifyObservers { $0.trainingFinished(success: success, message: message) }
+ 
+         // Clean up control files
+diff --git a/Sources/Flux2Core/Training/Control/TrainingPreviewRequest.swift b/Sources/Flux2Core/Training/Control/TrainingPreviewRequest.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/Flux2Core/Training/Control/TrainingPreviewRequest.swift
+@@ -0,0 +1,113 @@
++import Foundation
++import CryptoKit
++import ImageIO
++
++/// Immutable preview work committed alongside the native training checkpoint.
++/// Generated-image progress lives in validation_images.json; optimizer/state bytes are unchanged.
++struct TrainingPreviewRequest: Codable, Equatable, Sendable {
++    struct Image: Codable, Equatable, Sendable {
++        let fileName: String
++        let width: Int
++        let height: Int
++    }
++
++    static let fileName = "validation_request.json"
++    let version: Int
++    let step: Int
++    let configurationDigest: String
++    let expectedImages: [Image]
++
++    init(step: Int, config: SimpleLoRAConfig, modelType: Flux2Model) throws {
++        guard step > 0 else { throw TrainingSession.SessionError.invalidState("Invalid preview step") }
++        self.version = 1
++        self.step = step
++        self.expectedImages = config.validationPrompts.enumerated().flatMap { index, prompt in
++            let trigger = prompt.applyTrigger ? "_trigger" : "_notrigger"
++            let i2i = prompt.referenceImage != nil ? "_i2i" : ""
++            let prefix = "prompt_\(index)\(trigger)\(i2i)"
++            var images: [Image] = []
++            if prompt.is512 { images.append(Image(fileName: prefix + "_512x512.png", width: 512, height: 512)) }
++            if prompt.is1024 { images.append(Image(fileName: prefix + "_1024x1024.png", width: 1024, height: 1024)) }
++            return images
++        }
++        let prompts: [[String: Any]] = config.validationPrompts.map { prompt in
++            ["prompt": prompt.prompt, "is512": prompt.is512, "is1024": prompt.is1024,
++             "applyTrigger": prompt.applyTrigger, "seed": String(prompt.seed ?? config.validationSeed),
++             "referenceImage": prompt.referenceImage?.standardizedFileURL.path ?? ""]
++        }
++        let quantizationEncoder = JSONEncoder()
++        quantizationEncoder.outputFormatting = [.sortedKeys]
++        let quantization = try quantizationEncoder.encode(config.validationQuantization ?? .balanced)
++        let paths = config.validationModelPaths
++        let identity: [String: Any] = [
++            "model": modelType.rawValue, "prompts": prompts,
++            "trigger": config.triggerWord ?? "", "steps": config.validationSteps,
++            "quantization": String(decoding: quantization, as: UTF8.self),
++            "transformer": paths?.transformer.standardizedFileURL.path ?? "",
++            "textEncoder": paths?.textEncoder.standardizedFileURL.path ?? "",
++            "vae": paths?.vae.standardizedFileURL.path ?? ""
++        ]
++        let data = try JSONSerialization.data(withJSONObject: identity, options: [.sortedKeys])
++        configurationDigest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
++    }
++
++    /// Add a request to an already committed same-step checkpoint without replacing native state.
++    func persist(in directory: URL) throws {
++        let destination = directory.appendingPathComponent(Self.fileName)
++        if FileManager.default.fileExists(atPath: destination.path) {
++            guard try JSONDecoder().decode(Self.self, from: Data(contentsOf: destination)) == self else {
++                throw TrainingSession.SessionError.invalidState("Checkpoint preview request differs")
++            }
++            return
++        }
++        let encoder = JSONEncoder()
++        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
++        let temporary = directory.appendingPathComponent(".validation-request-\(UUID().uuidString)")
++        defer { try? FileManager.default.removeItem(at: temporary) }
++        try encoder.encode(self).write(to: temporary, options: .withoutOverwriting)
++        do { try FileManager.default.moveItem(at: temporary, to: destination) }
++        catch {
++            // Another writer cannot silently replace a different request.
++            guard FileManager.default.fileExists(atPath: destination.path),
++                  try JSONDecoder().decode(Self.self, from: Data(contentsOf: destination)) == self else { throw error }
++        }
++    }
++
++    static func load(in directory: URL, step: Int, config: SimpleLoRAConfig, modelType: Flux2Model) throws -> Self? {
++        let path = directory.appendingPathComponent(fileName)
++        guard FileManager.default.fileExists(atPath: path.path) else { return nil }
++        let request = try JSONDecoder().decode(Self.self, from: Data(contentsOf: path))
++        guard request == (try Self(step: step, config: config, modelType: modelType)) else {
++            throw TrainingSession.SessionError.invalidState("Checkpoint preview configuration differs")
++        }
++        return request
++    }
++
++    /// Fail closed on a corrupt manifest, escaped name or an image which no longer decodes.
++    func completedImages(in directory: URL) throws -> [URL] {
++        let manifest = directory.appendingPathComponent("validation_images.json")
++        guard FileManager.default.fileExists(atPath: manifest.path) else { return [] }
++        let names = try JSONDecoder().decode([String].self, from: Data(contentsOf: manifest))
++        let expected = Dictionary(uniqueKeysWithValues: expectedImages.map { ($0.fileName, $0) })
++        guard Set(names).count == names.count, names.allSatisfy({ expected[$0] != nil }) else {
++            throw TrainingSession.SessionError.invalidState("Invalid checkpoint preview manifest")
++        }
++        return try names.map { name in
++            let image = expected[name]!
++            let path = directory.appendingPathComponent(name)
++            let values = try path.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
++            guard values.isSymbolicLink != true, values.isRegularFile == true,
++                  let source = CGImageSourceCreateWithURL(path as CFURL, nil),
++                  CGImageSourceGetType(source) as String? == "public.png",
++                  let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil),
++                  decoded.width == image.width, decoded.height == image.height else {
++                throw TrainingSession.SessionError.invalidState("Invalid checkpoint preview image")
++            }
++            return path
++        }
++    }
++
++    func isComplete(in directory: URL) throws -> Bool {
++        try Set(completedImages(in: directory).map(\.lastPathComponent)) == Set(expectedImages.map(\.fileName))
++    }
++}
+diff --git a/Sources/Flux2Core/Training/Control/TrainingSession.swift b/Sources/Flux2Core/Training/Control/TrainingSession.swift
+--- a/Sources/Flux2Core/Training/Control/TrainingSession.swift
++++ b/Sources/Flux2Core/Training/Control/TrainingSession.swift
+@@ -72,6 +72,21 @@
+ 
+     /// Task running the training
+     private var trainingTask: Task<Void, Error>?
++
++    public typealias TransformerLoader = @Sendable () async throws -> Flux2Transformer2DModel
++    public typealias TextEncoderFactory = @Sendable () -> (@Sendable (String) async throws -> MLXArray)
++
++    private let sessionLock = NSLock()
++    private var sessionRunning = false
++
++    // Internal injection replaces only inference for small lifecycle tests; production uses
++    // the same preview generator as the preloaded entry point.
++    enum PreviewRequest: Sendable {
++        case baseline
++        case checkpoint(TrainingPreviewRequest, URL)
++    }
++    var previewExecutorForTesting: (@Sendable (PreviewRequest) async throws -> Void)?
++    weak var lastSegmentTrainerForTesting: SimpleLoRATrainer?
+ 
+     // MARK: - Initialization
+ 
+@@ -111,9 +126,8 @@
+         weightsOnlyResume: Bool = false
+     ) async throws {
+ 
+-        guard trainer == nil, status == .idle || status == .running || status == .completed || status == .failed else {
+-            throw SessionError.alreadyRunning
+-        }
++        try beginSession()
++        defer { endSession() }
+ 
+         // Check for resume
+         let (startStep, savedOptimizerState, restoredState) = try resolveResumeMode(
+@@ -175,9 +189,177 @@
+             )
+             controller.notifyFinished(success: true, message: "Training completed successfully")
+         } catch {
+-            controller.notifyFinished(success: false, message: error.localizedDescription)
++            controller.notifyFinished(success: false, message: error.localizedDescription,
++                                      cancelled: error is CancellationError)
+             throw error
+         }
++    }
++
++    /// Train in independently owned segments, releasing Base, AdamW and DOP before previews.
++    /// Loaders must capture paths/configuration, not an already loaded training model.
++    public func start(
++        config: SimpleLoRAConfig,
++        modelType: Flux2Model,
++        resumeMode: ResumeMode = .autoResume,
++        transformerLoader: @escaping TransformerLoader,
++        cachedLatents: [CachedLatentEntry],
++        cachedEmbeddings: [String: CachedEmbeddingEntry],
++        textEncoderFactory: TextEncoderFactory? = nil,
++        weightsOnlyResume: Bool = false
++    ) async throws {
++        try beginSession()
++        defer { endSession() }
++        do {
++            var continuation = try resolveResumeMode(resumeMode: resumeMode, config: config, modelType: modelType)
++            try requireOptimizer(continuation, weightsOnly: weightsOnlyResume)
++            var initial = continuation.state ?? TrainingState(
++                totalSteps: config.maxSteps, rngSeed: config.validationSeed,
++                configHash: TrainingState.hashConfig(modelType: modelType.rawValue, rank: config.rank,
++                    alpha: config.alpha, learningRate: config.learningRate, datasetPath: config.outputDir.path),
++                modelType: modelType.rawValue, loraRank: config.rank, loraAlpha: config.alpha)
++            initial.totalSteps = config.maxSteps
++            controller.updateState(initial)
++            controller.setStatus(.running)
++            try FileManager.default.createDirectory(at: config.outputDir, withIntermediateDirectories: true)
++            try await controller.preparationBarrier()
++
++            if continuation.state == nil, !config.validationPrompts.isEmpty {
++                try await executePreview(.baseline, config: config, modelType: modelType)
++            }
++
++            var history: [SimpleLoRATrainer.LossPoint] = []
++            var useWeightsOnlyResume = weightsOnlyResume
++            while true {
++                try await controller.preparationBarrier()
++                // A committed request survives process death or Stop during a partial preview.
++                // Finish it before allocating Base, even if this checkpoint reached the target.
++                if continuation.state != nil {
++                    let directory = checkpointDirectory(step: continuation.startStep, config: config)
++                    if let request = try TrainingPreviewRequest.load(in: directory, step: continuation.startStep,
++                                                                      config: config, modelType: modelType),
++                       try !request.isComplete(in: directory) {
++                        try await executePreview(.checkpoint(request, directory), config: config, modelType: modelType)
++                    }
++                }
++                try await controller.preparationBarrier()
++                if continuation.startStep >= config.maxSteps {
++                    if continuation.state != nil {
++                        let checkpoint = checkpointDirectory(step: continuation.startStep, config: config)
++                        // Checkpoints and final weights use the same saver and metadata contract.
++                        // Recover a terminal interruption without loading Base solely to save again.
++                        try Data(contentsOf: checkpoint.appendingPathComponent("lora.safetensors")).write(
++                            to: config.outputDir.appendingPathComponent("lora_final.safetensors"), options: .atomic)
++                    }
++                    break
++                }
++
++                let outcome = try await runSegment(config: config, modelType: modelType,
++                    transformerLoader: transformerLoader, textEncoderFactory: textEncoderFactory,
++                    cachedLatents: cachedLatents, cachedEmbeddings: cachedEmbeddings,
++                    continuation: continuation, weightsOnlyResume: useWeightsOnlyResume, lossHistory: history)
++                // runSegment's async frame and its defer have ended; no training owners remain.
++                StreamOrDevice.default.stream.synchronize()
++                MLX.Memory.clearCache()
++                history = outcome.lossHistory
++                controller.updateState(outcome.state)
++                try await controller.preparationBarrier()
++                switch outcome.reason {
++                case .stopped:
++                    throw CancellationError()
++                case .completed:
++                    controller.notifyFinished(success: true, message: "Training completed successfully")
++                    return
++                case .validation:
++                    continuation = try resolveResumeMode(resumeMode: .fromStep(outcome.state.currentStep),
++                                                         config: config, modelType: modelType)
++                    // A weights-only external resume never resets moments again at internal boundaries.
++                    try requireOptimizer(continuation, weightsOnly: false)
++                    useWeightsOnlyResume = false
++                }
++            }
++            controller.notifyFinished(success: true, message: "Training completed successfully")
++        } catch {
++            StreamOrDevice.default.stream.synchronize()
++            MLX.Memory.clearCache()
++            controller.notifyFinished(success: false, message: error.localizedDescription,
++                                      cancelled: error is CancellationError)
++            throw error
++        }
++    }
++
++    private func runSegment(
++        config: SimpleLoRAConfig, modelType: Flux2Model,
++        transformerLoader: TransformerLoader, textEncoderFactory: TextEncoderFactory?,
++        cachedLatents: [CachedLatentEntry], cachedEmbeddings: [String: CachedEmbeddingEntry],
++        continuation: (startStep: Int, optimizerState: URL?, state: TrainingState?),
++        weightsOnlyResume: Bool, lossHistory: [SimpleLoRATrainer.LossPoint]
++    ) async throws -> SimpleLoRATrainer.SegmentOutcome {
++        try await controller.preparationBarrier()
++        let transformer = try await transformerLoader()
++        try await controller.preparationBarrier()
++        let trainer = SimpleLoRATrainer(config: config, modelType: modelType, controller: controller)
++        self.trainer = trainer
++        lastSegmentTrainerForTesting = trainer
++        defer { self.trainer = nil }
++        let encoder = textEncoderFactory?()
++        return try await trainer.trainSegment(transformer: transformer, cachedLatents: cachedLatents,
++            cachedEmbeddings: cachedEmbeddings, textEncoder: encoder,
++            startStep: continuation.startStep,
++            optimizerState: weightsOnlyResume ? nil : continuation.optimizerState,
++            resumedState: continuation.state, restoreAccumulatedGradients: !weightsOnlyResume,
++            yieldForValidation: true, skipBaseline: true, initialLossHistory: lossHistory)
++    }
++
++    private func executePreview(_ request: PreviewRequest, config: SimpleLoRAConfig, modelType: Flux2Model) async throws {
++        StreamOrDevice.default.stream.synchronize()
++        MLX.Memory.clearCache()
++        let step: Int?
++        switch request { case .baseline: step = nil; case .checkpoint(let checkpoint, _): step = checkpoint.step }
++        controller.notifyPreviewWillStart(step: step)
++        try await controller.preparationBarrier()
++        if let executor = previewExecutorForTesting {
++            try await executor(request)
++        } else {
++            let preview = SimpleLoRATrainer(config: config, modelType: modelType, controller: controller)
++            switch request {
++            case .baseline:
++                try await preview.generateBaselineImages()
++            case .checkpoint(let checkpoint, let directory):
++                try await preview.generateValidationImages(loraCheckpointPath: directory.appendingPathComponent("lora.safetensors"),
++                                                          checkpointDir: directory, step: checkpoint.step)
++            }
++        }
++        StreamOrDevice.default.stream.synchronize()
++        MLX.Memory.clearCache()
++        if case .checkpoint(let checkpoint, let directory) = request {
++            guard try checkpoint.isComplete(in: directory) else {
++                throw SessionError.invalidState("Checkpoint preview did not finish")
++            }
++        }
++        try await controller.preparationBarrier()
++    }
++
++    private func checkpointDirectory(step: Int, config: SimpleLoRAConfig) -> URL {
++        config.outputDir.appendingPathComponent("checkpoint_\(String(format: "%06d", step))")
++    }
++
++    private func requireOptimizer(_ continuation: (startStep: Int, optimizerState: URL?, state: TrainingState?), weightsOnly: Bool) throws {
++        if continuation.state != nil, continuation.optimizerState == nil, !weightsOnly {
++            throw SessionError.missingOptimizerState
++        }
++    }
++
++    private func beginSession() throws {
++        sessionLock.lock()
++        defer { sessionLock.unlock() }
++        guard !sessionRunning else { throw SessionError.alreadyRunning }
++        sessionRunning = true
++    }
++
++    private func endSession() {
++        sessionLock.lock()
++        sessionRunning = false
++        sessionLock.unlock()
+     }
+ 
+     /// Wait for training to complete (no-op when training runs synchronously)
+diff --git a/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift b/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
+--- a/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
++++ b/Sources/Flux2Core/Training/Loop/SimpleLoRATrainer.swift
+@@ -220,6 +220,17 @@
+     ///   - textEncoder: Optional text encoder for DOP
+     ///   - startStep: Step to start from (for resume, default 0)
+     ///   - optimizerState: URL to optimizer state file (for resume)
++    struct LossPoint: Sendable {
++        let step: Int
++        let loss: Float
++    }
++    struct SegmentOutcome: Sendable {
++        enum Reason: Sendable { case completed, validation, stopped }
++        let reason: Reason
++        let state: TrainingState
++        let lossHistory: [LossPoint]
++    }
++
+     public func train(
+         transformer: Flux2Transformer2DModel,
+         cachedLatents: [CachedLatentEntry],
+@@ -231,6 +242,28 @@
+         resumedState: TrainingState? = nil,
+         restoreAccumulatedGradients: Bool = true
+     ) async throws {
++        let result = try await trainSegment(transformer: transformer, cachedLatents: cachedLatents,
++            cachedEmbeddings: cachedEmbeddings, vae: vae, textEncoder: textEncoder,
++            startStep: startStep, optimizerState: optimizerState, resumedState: resumedState,
++            restoreAccumulatedGradients: restoreAccumulatedGradients,
++            yieldForValidation: false, skipBaseline: false, initialLossHistory: [])
++        if case .stopped = result.reason { throw CancellationError() }
++    }
++
++    func trainSegment(
++        transformer: Flux2Transformer2DModel,
++        cachedLatents: [CachedLatentEntry],
++        cachedEmbeddings: [String: CachedEmbeddingEntry],
++        vae: AutoencoderKLFlux2? = nil,
++        textEncoder: ((String) async throws -> MLXArray)? = nil,
++        startStep: Int = 0,
++        optimizerState: URL? = nil,
++        resumedState: TrainingState? = nil,
++        restoreAccumulatedGradients: Bool = true,
++        yieldForValidation: Bool,
++        skipBaseline: Bool,
++        initialLossHistory: [LossPoint]
++    ) async throws -> SegmentOutcome {
+         guard !cachedLatents.isEmpty else {
+             throw SimpleLoRATrainerError.noLatents
+         }
+@@ -241,6 +274,17 @@
+         isRunning = true
+         shouldStop = false
+         currentStep = startStep
++        lossHistory = initialLossHistory.map { (step: $0.step, loss: $0.loss) }
++        defer {
++            isRunning = false
++            // These closures capture Base/optimizer even after the last GPU operation.
++            cachedLossAndGrad = nil
++            cachedDOPLossAndGrad = nil
++            compiledTrainingStep = nil
++            preservationEmbeddings.removeAll()
++            captionToPreservationCaption.removeAll()
++            positionIdCache.removeAll()
++        }
+ 
+         // Create output directory if needed
+         try FileManager.default.createDirectory(at: config.outputDir, withIntermediateDirectories: true)
+@@ -264,7 +308,6 @@
+         )
+ 
+         trainingState?.totalSteps = config.maxSteps
+-        defer { isRunning = false }
+         try await controller?.preparationBarrier()
+ 
+         print("=".repeating(60))
+@@ -334,7 +377,7 @@
+         try await controller?.preparationBarrier()
+         // Generate baseline images (WITHOUT LoRA) for comparison
+         // Only on fresh start (not resume)
+-        if startStep == 0 && !config.validationPrompts.isEmpty {
++        if !skipBaseline, startStep == 0 && !config.validationPrompts.isEmpty {
+             try await generateBaselineImages()
+ 
+             // CRITICAL: Baseline generation unloads the text encoder to save memory.
+@@ -649,35 +692,42 @@
+         guard startStep < config.maxSteps else {
+             let message = "Nothing to train: resume step \(startStep) already at the target \(config.maxSteps)."
+             print(message)
+-            isRunning = false
+-            controller?.notifyFinished(success: true, message: message)
+-            return
++            return segmentOutcome(.completed)
+         }
+         let firstStep = startStep + 1
+         for step in firstStep...config.maxSteps {
+-            // Check for stop request (from controller or internal flag)
+-            if shouldStop { break }
++            try Task.checkCancellation()
++            // Stop is a distinct segment result, never a completed run.
++            if shouldStop {
++                if currentStep > 0 {
++                    try await saveCheckpoint(step: currentStep, transformer: transformer, optimizer: optimizer, accumulatedGrads: accumulatedGrads)
++                }
++                return segmentOutcome(.stopped)
++            }
+             if let ctrl = controller {
+                 if ctrl.shouldForceStop() {
+                     print("\n⛔ Force stop requested")
+-                    break
++                    return segmentOutcome(.stopped)
+                 }
+                 if ctrl.shouldStop() {
+                     print("\n🛑 Stop requested, saving checkpoint...")
+-                    // Save final checkpoint before stopping
+-                    try await saveCheckpoint(step: currentStep, transformer: transformer, optimizer: optimizer, accumulatedGrads: accumulatedGrads)
+-                    break
++                    if currentStep > 0 {
++                        try await saveCheckpoint(step: currentStep, transformer: transformer, optimizer: optimizer, accumulatedGrads: accumulatedGrads)
++                    }
++                    return segmentOutcome(.stopped)
+                 }
+                 // Check for pause - save checkpoint BEFORE entering pause
+                 if ctrl.shouldPause() {
+                     print("\n⏸️  Pause requested, saving checkpoint first...")
+-                    try await saveCheckpoint(step: currentStep, transformer: transformer, optimizer: optimizer, accumulatedGrads: accumulatedGrads)
++                    if currentStep > 0 {
++                        try await saveCheckpoint(step: currentStep, transformer: transformer, optimizer: optimizer, accumulatedGrads: accumulatedGrads)
++                    }
+                     print("   Checkpoint saved. You can safely quit or wait for resume.")
+ 
+                     // Now wait while paused
+                     if !ctrl.waitWhilePaused() {
+-                        // Stop was requested while paused - keep the checkpoint
+-                        break
++                        // Stop was requested while paused - keep the checkpoint.
++                        return segmentOutcome(.stopped)
+                     }
+ 
+                     // A pause checkpoint is a valid retained checkpoint, including when it
+@@ -757,38 +807,54 @@
+                 }
+             }
+ 
++            controller?.updateState(trainingState!)
+             progressCallback?(step, config.maxSteps, mainLoss)
+             controller?.notifyStepCompleted(step: step, totalSteps: config.maxSteps, loss: mainLoss)
+-            controller?.updateState(trainingState!)
+-
+-            // Checkpoint (regular or on-demand)
+             let isManualCheckpoint = controller?.shouldCheckpoint() ?? false
+             let isScheduledCheckpoint = step % config.saveEveryNSteps == 0
+-            let shouldCheckpoint = isScheduledCheckpoint || isManualCheckpoint
++            let needsValidation = !config.validationPrompts.isEmpty &&
++                (step % config.validationEveryNSteps == 0 || isManualCheckpoint)
++            let previewRequest = needsValidation ? try TrainingPreviewRequest(step: step, config: config, modelType: modelType) : nil
++            if controller?.shouldForceStop() == true { return segmentOutcome(.stopped) }
++            if shouldStop || controller?.shouldStop() == true {
++                try await saveCheckpoint(step: step, transformer: transformer, optimizer: optimizer,
++                                         accumulatedGrads: accumulatedGrads, previewRequest: previewRequest)
++                return segmentOutcome(.stopped)
++            }
++
++            // Each preview needs a native checkpoint, even when the save cadence differs.
++            let shouldCheckpoint = isScheduledCheckpoint || isManualCheckpoint || needsValidation
+             if shouldCheckpoint {
+-                try await saveCheckpoint(step: step, transformer: transformer, optimizer: optimizer, accumulatedGrads: accumulatedGrads)
+-
+-                // Generate validation images using DISTILLED model (much better quality with few steps)
+-                // Also generate on manual checkpoint (not just scheduled validation intervals)
+-                let isScheduledValidation = step % config.validationEveryNSteps == 0
+-                if !config.validationPrompts.isEmpty,
+-                   (isScheduledValidation || isManualCheckpoint) {
++                try await saveCheckpoint(step: step, transformer: transformer, optimizer: optimizer,
++                                         accumulatedGrads: accumulatedGrads, previewRequest: previewRequest)
++                if let previewRequest {
++                    if yieldForValidation {
++                        if step == config.maxSteps { try saveFinalWeights(from: transformer) }
++                        return segmentOutcome(.validation)
++                    }
+                     let checkpointDir = config.outputDir.appendingPathComponent("checkpoint_\(String(format: "%06d", step))")
+-                    let checkpointPath = checkpointDir.appendingPathComponent("lora.safetensors")
+-                    try await generateValidationImages(
+-                        loraCheckpointPath: checkpointPath,
+-                        checkpointDir: checkpointDir,
+-                        step: step
+-                    )
+-                }
+-            }
+-        }
+-        
+-        // Save final weights
++                    try await generateValidationImages(loraCheckpointPath: checkpointDir.appendingPathComponent("lora.safetensors"),
++                                                       checkpointDir: checkpointDir, step: previewRequest.step)
++                }
++            }
++        }
++        
++        if shouldStop || controller?.shouldStop() == true { return segmentOutcome(.stopped) }
++        try Task.checkCancellation()
++        try saveFinalWeights(from: transformer)
++        return segmentOutcome(.completed)
++    }
++
++    private func segmentOutcome(_ reason: SegmentOutcome.Reason) -> SegmentOutcome {
++        SegmentOutcome(reason: reason, state: trainingState!,
++                       lossHistory: lossHistory.map { LossPoint(step: $0.step, loss: $0.loss) })
++    }
++
++    private func saveFinalWeights(from transformer: Flux2Transformer2DModel) throws {
+         let finalPath = config.outputDir.appendingPathComponent("lora_final.safetensors")
+         try saveLoRAWeights(from: transformer, to: finalPath)
+         print()
+-        print("Training complete!")
++        print("Training weights finalized.")
+         print("Final weights saved to: \(finalPath.path)")
+         
+         // Analyze final weight magnitudes
+@@ -1505,12 +1571,16 @@
+         step: Int,
+         transformer: Flux2Transformer2DModel,
+         optimizer: ResumableAdamW,
+-        accumulatedGrads: NestedDictionary<String, MLXArray>? = nil
++        accumulatedGrads: NestedDictionary<String, MLXArray>? = nil,
++        previewRequest: TrainingPreviewRequest? = nil
+     ) async throws {
+         let fm = FileManager.default
+         let checkpointDir = config.outputDir.appendingPathComponent("checkpoint_\(String(format: "%06d", step))")
+         // Repeated Pause/Stop at the same completed step must preserve validation/publish data.
+-        if fm.fileExists(atPath: checkpointDir.appendingPathComponent("training_state.json").path) { return }
++        if fm.fileExists(atPath: checkpointDir.appendingPathComponent("training_state.json").path) {
++            try previewRequest?.persist(in: checkpointDir)
++            return
++        }
+         let staging = config.outputDir.appendingPathComponent(".checkpoint-\(UUID().uuidString)")
+         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+         defer { try? fm.removeItem(at: staging) }
+@@ -1523,6 +1593,7 @@
+         trainingState?.recordCheckpoint(step: step)
+         trainingState?.optimizerStatePath = "optimizer_state.safetensors"
+         try trainingState?.save(to: staging.appendingPathComponent("training_state.json"))
++        try previewRequest?.persist(in: staging)
+         // An incomplete legacy directory is kept for recovery; only a complete staging directory
+         // is ever exposed under a resumable checkpoint name.
+         if fm.fileExists(atPath: checkpointDir.path) {
+@@ -1655,7 +1726,7 @@
+ 
+     /// Generate baseline images WITHOUT LoRA for comparison
+     /// Called at the beginning of training before any LoRA weights are applied
+-    private func generateBaselineImages() async throws {
++    func generateBaselineImages() async throws {
+         print("Generating baseline images (no LoRA)...")
+         fflush(stdout)
+ 
+@@ -1671,95 +1742,108 @@
+             quantization: inferenceQuantization, modelPaths: config.validationModelPaths
+         )
+ 
+-        // Generate images for each validation prompt
+-        for (index, promptConfig) in config.validationPrompts.enumerated() {
+-            try await controller?.preparationBarrier()
+-            // Build the actual prompt (with or without trigger)
+-            let prompt: String
+-            if promptConfig.applyTrigger, let trigger = config.triggerWord {
+-                prompt = "\(trigger), \(promptConfig.prompt)"
+-            } else {
+-                prompt = promptConfig.prompt
+-            }
+-
+-            let triggerSuffix = promptConfig.applyTrigger ? "_trigger" : "_notrigger"
+-            let i2iSuffix = promptConfig.referenceImage != nil ? "_i2i" : ""
+-            // Use per-prompt seed if available, otherwise global seed
+-            let seed = promptConfig.seed ?? config.validationSeed
+-
+-            // Load reference image for I2I validation if specified
+-            let referenceImages: [CGImage]?
+-            if let refPath = promptConfig.referenceImage,
+-               let imageSource = CGImageSourceCreateWithURL(refPath as CFURL, nil),
+-               let cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) {
+-                referenceImages = [cgImage]
+-            } else {
+-                referenceImages = nil
+-            }
+-
+-            // Generate 512x512 if requested
+-            if promptConfig.is512 {
+-                print("  [\(index + 1)/\(config.validationPrompts.count)] 512x512\(triggerSuffix)\(i2iSuffix): \(promptConfig.prompt.prefix(40))...")
+-                fflush(stdout)
+-                let result: Flux2GenerationResult
+-                if let refImages = referenceImages {
+-                    result = try await pipeline.generateImageToImageWithResult(
+-                        prompt: prompt,
+-                        images: refImages,
+-                        height: 512,
+-                        width: 512,
+-                        steps: config.validationSteps,
+-                        guidance: 1.0,
+-                        seed: seed
+-                    )
++        do {
++            // Generate images for each validation prompt
++            for (index, promptConfig) in config.validationPrompts.enumerated() {
++                try await controller?.preparationBarrier()
++                // Build the actual prompt (with or without trigger)
++                let prompt: String
++                if promptConfig.applyTrigger, let trigger = config.triggerWord {
++                    prompt = "\(trigger), \(promptConfig.prompt)"
+                 } else {
+-                    result = try await pipeline.generateTextToImageWithResult(
+-                        prompt: prompt,
+-                        height: 512,
+-                        width: 512,
+-                        steps: config.validationSteps,
+-                        guidance: 1.0,
+-                        seed: seed
+-                    )
+-                }
+-                let imagePath = baselineDir.appendingPathComponent("prompt_\(index)\(triggerSuffix)\(i2iSuffix)_512x512.png")
+-                try saveImage(result.image, to: imagePath)
+-                print("    Saved: baseline/\(imagePath.lastPathComponent)")
+-            }
+-
+-            // Generate 1024x1024 if requested
+-            if promptConfig.is1024 {
+-                print("  [\(index + 1)/\(config.validationPrompts.count)] 1024x1024\(triggerSuffix)\(i2iSuffix): \(promptConfig.prompt.prefix(40))...")
+-                fflush(stdout)
+-                let result: Flux2GenerationResult
+-                if let refImages = referenceImages {
+-                    result = try await pipeline.generateImageToImageWithResult(
+-                        prompt: prompt,
+-                        images: refImages,
+-                        height: 1024,
+-                        width: 1024,
+-                        steps: config.validationSteps,
+-                        guidance: 1.0,
+-                        seed: seed
+-                    )
++                    prompt = promptConfig.prompt
++                }
++
++                let triggerSuffix = promptConfig.applyTrigger ? "_trigger" : "_notrigger"
++                let i2iSuffix = promptConfig.referenceImage != nil ? "_i2i" : ""
++                // Use per-prompt seed if available, otherwise global seed
++                let seed = promptConfig.seed ?? config.validationSeed
++
++                // Load reference image for I2I validation if specified
++                let referenceImages: [CGImage]?
++                if let refPath = promptConfig.referenceImage,
++                   let imageSource = CGImageSourceCreateWithURL(refPath as CFURL, nil),
++                   let cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) {
++                    referenceImages = [cgImage]
+                 } else {
+-                    result = try await pipeline.generateTextToImageWithResult(
+-                        prompt: prompt,
+-                        height: 1024,
+-                        width: 1024,
+-                        steps: config.validationSteps,
+-                        guidance: 1.0,
+-                        seed: seed
+-                    )
+-                }
+-                let imagePath = baselineDir.appendingPathComponent("prompt_\(index)\(triggerSuffix)\(i2iSuffix)_1024x1024.png")
+-                try saveImage(result.image, to: imagePath)
+-                print("    Saved: baseline/\(imagePath.lastPathComponent)")
+-            }
+-        }
+-
++                    referenceImages = nil
++                }
++
++                // Generate 512x512 if requested
++                if promptConfig.is512 {
++                    try await controller?.preparationBarrier()
++                    print("  [\(index + 1)/\(config.validationPrompts.count)] 512x512\(triggerSuffix)\(i2iSuffix): \(promptConfig.prompt.prefix(40))...")
++                    fflush(stdout)
++                    let result: Flux2GenerationResult
++                    if let refImages = referenceImages {
++                        result = try await pipeline.generateImageToImageWithResult(
++                            prompt: prompt,
++                            images: refImages,
++                            height: 512,
++                            width: 512,
++                            steps: config.validationSteps,
++                            guidance: 1.0,
++                            seed: seed
++                        )
++                    } else {
++                        result = try await pipeline.generateTextToImageWithResult(
++                            prompt: prompt,
++                            height: 512,
++                            width: 512,
++                            steps: config.validationSteps,
++                            guidance: 1.0,
++                            seed: seed
++                        )
++                    }
++                    let imagePath = baselineDir.appendingPathComponent("prompt_\(index)\(triggerSuffix)\(i2iSuffix)_512x512.png")
++                    try saveImage(result.image, to: imagePath)
++                    print("    Saved: baseline/\(imagePath.lastPathComponent)")
++                    try await controller?.preparationBarrier()
++                }
++
++                // Generate 1024x1024 if requested
++                if promptConfig.is1024 {
++                    try await controller?.preparationBarrier()
++                    print("  [\(index + 1)/\(config.validationPrompts.count)] 1024x1024\(triggerSuffix)\(i2iSuffix): \(promptConfig.prompt.prefix(40))...")
++                    fflush(stdout)
++                    let result: Flux2GenerationResult
++                    if let refImages = referenceImages {
++                        result = try await pipeline.generateImageToImageWithResult(
++                            prompt: prompt,
++                            images: refImages,
++                            height: 1024,
++                            width: 1024,
++                            steps: config.validationSteps,
++                            guidance: 1.0,
++                            seed: seed
++                        )
++                    } else {
++                        result = try await pipeline.generateTextToImageWithResult(
++                            prompt: prompt,
++                            height: 1024,
++                            width: 1024,
++                            steps: config.validationSteps,
++                            guidance: 1.0,
++                            seed: seed
++                        )
++                    }
++                    let imagePath = baselineDir.appendingPathComponent("prompt_\(index)\(triggerSuffix)\(i2iSuffix)_1024x1024.png")
++                    try saveImage(result.image, to: imagePath)
++                    print("    Saved: baseline/\(imagePath.lastPathComponent)")
++                    try await controller?.preparationBarrier()
++                }
++            }
++
++        } catch {
++            await pipeline.clearAll()
++            StreamOrDevice.default.stream.synchronize()
++            MLX.Memory.clearCache()
++            throw error
++        }
++        await pipeline.clearAll()
++        StreamOrDevice.default.stream.synchronize()
++        MLX.Memory.clearCache()
+         print()
+-        MLX.Memory.clearCache()
+         fflush(stdout)
+     }
+ 
+@@ -1767,8 +1851,8 @@
+ 
+     /// Generate validation images using DISTILLED model via Flux2Pipeline
+     /// This produces better results with few steps since distilled model is optimized for fast inference
+-    /// WARNING: This loads a second copy of the model - may cause OOM on large models (Klein 9B, Dev)
+-    private func generateValidationImages(
++    /// Reloadable sessions call this only after their training segment has been released.
++    func generateValidationImages(
+         loraCheckpointPath: URL,
+         checkpointDir: URL,
+         step: Int
+@@ -1776,131 +1860,141 @@
+         print("  Generating validation images...")
+         fflush(stdout)
+ 
+-        // Create pipeline with distilled model - this loads a SECOND copy of the model!
+-        // For large models, consider disabling validation (validation.prompts: [])
++        let request = try TrainingPreviewRequest.load(in: checkpointDir, step: step, config: config, modelType: modelType)
++            ?? TrainingPreviewRequest(step: step, config: config, modelType: modelType)
++        var generatedImages = try request.completedImages(in: checkpointDir)
++        if generatedImages.count == request.expectedImages.count { return }
++
++        // The reloadable session has already released its training segment.
+         let inferenceModel = modelType.inferenceVariant
+         let inferenceQuantization: Flux2QuantizationConfig = config.validationQuantization ?? .balanced
+-        var pipeline: Flux2Pipeline? = Flux2Pipeline(
++        let pipeline = Flux2Pipeline(
+             model: inferenceModel,
+             quantization: inferenceQuantization, modelPaths: config.validationModelPaths
+         )
+ 
+-        // Load LoRA from checkpoint we just saved
+-        let loraConfig = LoRAConfig(
+-            filePath: loraCheckpointPath.path,
+-            scale: 1.0
+-        )
+-        try pipeline!.loadLoRA(loraConfig)
+-
+-        var generatedImages: [URL] = []
+-        // Generate images for each validation prompt
+-        for (index, promptConfig) in config.validationPrompts.enumerated() {
+-            try await controller?.preparationBarrier()
+-            // Build the actual prompt (with or without trigger)
+-            let prompt: String
+-            if promptConfig.applyTrigger, let trigger = config.triggerWord {
+-                prompt = "\(trigger), \(promptConfig.prompt)"
+-            } else {
+-                prompt = promptConfig.prompt
+-            }
+-
+-            let triggerSuffix = promptConfig.applyTrigger ? "_trigger" : "_notrigger"
+-            let i2iSuffix = promptConfig.referenceImage != nil ? "_i2i" : ""
+-            // Use per-prompt seed if available, otherwise global seed
+-            let seed = promptConfig.seed ?? config.validationSeed
+-
+-            // Load reference image for I2I validation if specified
+-            let referenceImages: [CGImage]?
+-            if let refPath = promptConfig.referenceImage,
+-               let imageSource = CGImageSourceCreateWithURL(refPath as CFURL, nil),
+-               let cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) {
+-                referenceImages = [cgImage]
+-            } else {
+-                referenceImages = nil
+-            }
+-
+-            // Generate 512x512 if requested
+-            if promptConfig.is512 {
+-                print("    [\(index + 1)/\(config.validationPrompts.count)] 512x512\(triggerSuffix)\(i2iSuffix)...")
+-                fflush(stdout)
+-                let result: Flux2GenerationResult
+-                if let refImages = referenceImages {
+-                    result = try await pipeline!.generateImageToImageWithResult(
+-                        prompt: prompt,
+-                        images: refImages,
+-                        height: 512,
+-                        width: 512,
+-                        steps: config.validationSteps,
+-                        guidance: 1.0,
+-                        seed: seed
+-                    )
++        do {
++            // Load LoRA from the durable checkpoint.
++            let loraConfig = LoRAConfig(
++                filePath: loraCheckpointPath.path,
++                scale: 1.0
++            )
++            try pipeline.loadLoRA(loraConfig)
++
++            // Generate images for each validation prompt
++            for (index, promptConfig) in config.validationPrompts.enumerated() {
++                try await controller?.preparationBarrier()
++                // Build the actual prompt (with or without trigger)
++                let prompt: String
++                if promptConfig.applyTrigger, let trigger = config.triggerWord {
++                    prompt = "\(trigger), \(promptConfig.prompt)"
+                 } else {
+-                    result = try await pipeline!.generateTextToImageWithResult(
+-                        prompt: prompt,
+-                        height: 512,
+-                        width: 512,
+-                        steps: config.validationSteps,
+-                        guidance: 1.0,
+-                        seed: seed
+-                    )
+-                }
+-                // Save to checkpoint subdirectory
+-                let imagePath = checkpointDir.appendingPathComponent("prompt_\(index)\(triggerSuffix)\(i2iSuffix)_512x512.png")
+-                try saveImage(result.image, to: imagePath)
+-                generatedImages.append(imagePath)
+-                // Persist incrementally: even interruption after one preview leaves a usable manifest.
+-                try JSONEncoder().encode(generatedImages.map(\.lastPathComponent)).write(
+-                    to: checkpointDir.appendingPathComponent("validation_images.json"), options: .atomic)
+-                controller?.notifyValidationCompleted(step: step, images: generatedImages)
+-                print("      Saved: \(imagePath.lastPathComponent)")
+-            }
+-
+-            // Generate 1024x1024 if requested
+-            if promptConfig.is1024 {
+-                print("    [\(index + 1)/\(config.validationPrompts.count)] 1024x1024\(triggerSuffix)\(i2iSuffix)...")
+-                fflush(stdout)
+-                let result: Flux2GenerationResult
+-                if let refImages = referenceImages {
+-                    result = try await pipeline!.generateImageToImageWithResult(
+-                        prompt: prompt,
+-                        images: refImages,
+-                        height: 1024,
+-                        width: 1024,
+-                        steps: config.validationSteps,
+-                        guidance: 1.0,
+-                        seed: seed
+-                    )
++                    prompt = promptConfig.prompt
++                }
++
++                let triggerSuffix = promptConfig.applyTrigger ? "_trigger" : "_notrigger"
++                let i2iSuffix = promptConfig.referenceImage != nil ? "_i2i" : ""
++                // Use per-prompt seed if available, otherwise global seed
++                let seed = promptConfig.seed ?? config.validationSeed
++
++                // Load reference image for I2I validation if specified
++                let referenceImages: [CGImage]?
++                if let refPath = promptConfig.referenceImage,
++                   let imageSource = CGImageSourceCreateWithURL(refPath as CFURL, nil),
++                   let cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) {
++                    referenceImages = [cgImage]
+                 } else {
+-                    result = try await pipeline!.generateTextToImageWithResult(
+-                        prompt: prompt,
+-                        height: 1024,
+-                        width: 1024,
+-                        steps: config.validationSteps,
+-                        guidance: 1.0,
+-                        seed: seed
+-                    )
+-                }
+-                // Save to checkpoint subdirectory
+-                let imagePath = checkpointDir.appendingPathComponent("prompt_\(index)\(triggerSuffix)\(i2iSuffix)_1024x1024.png")
+-                try saveImage(result.image, to: imagePath)
+-                generatedImages.append(imagePath)
+-                // Persist incrementally: even interruption after one preview leaves a usable manifest.
+-                try JSONEncoder().encode(generatedImages.map(\.lastPathComponent)).write(
+-                    to: checkpointDir.appendingPathComponent("validation_images.json"), options: .atomic)
+-                controller?.notifyValidationCompleted(step: step, images: generatedImages)
+-                print("      Saved: \(imagePath.lastPathComponent)")
+-            }
+-        }
+-
+-        // CRITICAL: Explicitly unload pipeline and force memory cleanup
+-        // Without this, the second model copy stays in memory!
++                    referenceImages = nil
++                }
++
++                // Generate 512x512 if requested
++                if promptConfig.is512,
++                   !generatedImages.contains(where: { $0.lastPathComponent == "prompt_\(index)\(triggerSuffix)\(i2iSuffix)_512x512.png" }) {
++                    try await controller?.preparationBarrier()
++                    print("    [\(index + 1)/\(config.validationPrompts.count)] 512x512\(triggerSuffix)\(i2iSuffix)...")
++                    fflush(stdout)
++                    let result: Flux2GenerationResult
++                    if let refImages = referenceImages {
++                        result = try await pipeline.generateImageToImageWithResult(
++                            prompt: prompt,
++                            images: refImages,
++                            height: 512,
++                            width: 512,
++                            steps: config.validationSteps,
++                            guidance: 1.0,
++                            seed: seed
++                        )
++                    } else {
++                        result = try await pipeline.generateTextToImageWithResult(
++                            prompt: prompt,
++                            height: 512,
++                            width: 512,
++                            steps: config.validationSteps,
++                            guidance: 1.0,
++                            seed: seed
++                        )
++                    }
++                    // Save to checkpoint subdirectory
++                    let imagePath = checkpointDir.appendingPathComponent("prompt_\(index)\(triggerSuffix)\(i2iSuffix)_512x512.png")
++                    try saveImage(result.image, to: imagePath)
++                    generatedImages.append(imagePath)
++                    // Persist incrementally: even interruption after one preview leaves a usable manifest.
++                    try JSONEncoder().encode(generatedImages.map(\.lastPathComponent)).write(
++                        to: checkpointDir.appendingPathComponent("validation_images.json"), options: .atomic)
++                    controller?.notifyValidationCompleted(step: step, images: generatedImages)
++                    print("      Saved: \(imagePath.lastPathComponent)")
++                    try await controller?.preparationBarrier()
++                }
++
++                // Generate 1024x1024 if requested
++                if promptConfig.is1024,
++                   !generatedImages.contains(where: { $0.lastPathComponent == "prompt_\(index)\(triggerSuffix)\(i2iSuffix)_1024x1024.png" }) {
++                    try await controller?.preparationBarrier()
++                    print("    [\(index + 1)/\(config.validationPrompts.count)] 1024x1024\(triggerSuffix)\(i2iSuffix)...")
++                    fflush(stdout)
++                    let result: Flux2GenerationResult
++                    if let refImages = referenceImages {
++                        result = try await pipeline.generateImageToImageWithResult(
++                            prompt: prompt,
++                            images: refImages,
++                            height: 1024,
++                            width: 1024,
++                            steps: config.validationSteps,
++                            guidance: 1.0,
++                            seed: seed
++                        )
++                    } else {
++                        result = try await pipeline.generateTextToImageWithResult(
++                            prompt: prompt,
++                            height: 1024,
++                            width: 1024,
++                            steps: config.validationSteps,
++                            guidance: 1.0,
++                            seed: seed
++                        )
++                    }
++                    // Save to checkpoint subdirectory
++                    let imagePath = checkpointDir.appendingPathComponent("prompt_\(index)\(triggerSuffix)\(i2iSuffix)_1024x1024.png")
++                    try saveImage(result.image, to: imagePath)
++                    generatedImages.append(imagePath)
++                    // Persist incrementally: even interruption after one preview leaves a usable manifest.
++                    try JSONEncoder().encode(generatedImages.map(\.lastPathComponent)).write(
++                        to: checkpointDir.appendingPathComponent("validation_images.json"), options: .atomic)
++                    controller?.notifyValidationCompleted(step: step, images: generatedImages)
++                    print("      Saved: \(imagePath.lastPathComponent)")
++                    try await controller?.preparationBarrier()
++                }
++            }
++
++        } catch {
++            await pipeline.clearAll()
++            StreamOrDevice.default.stream.synchronize()
++            MLX.Memory.clearCache()
++            throw error
++        }
+         print("    Unloading validation pipeline...")
+-        await pipeline!.clearAll()
+-        pipeline = nil
+-
+-        // Force GPU sync, wait for deferred deallocations, then clear cache once
+-        eval([])
+-        try await Task.sleep(nanoseconds: 500_000_000)  // 0.5 seconds
++        await pipeline.clearAll()
++        StreamOrDevice.default.stream.synchronize()
+         MLX.Memory.clearCache()
+ 
+         print("    Validation complete, memory released")

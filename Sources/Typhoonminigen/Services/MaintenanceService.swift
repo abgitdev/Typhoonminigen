@@ -1,36 +1,34 @@
 import Foundation
 import MLX
-import Flux2Core
-import FluxTextEncoders
 
-/// Logs + cache cleanup. Never touches the Models directory (that is the Model-management
-/// feature's job) so a cache-clear can't cost a multi-GB re-download.
+/// Logs, cache cleanup and full data removal. Cache clearing never deletes model files
+/// (see `modelProtectors`), so a cache-clear can't cost a multi-GB re-download.
 enum MaintenanceService {
     /// Clear the app log file. Returns bytes freed AND bytes still on disk afterwards.
-    static func clearLogs() -> (freed: Int64, remaining: Int64) {
-        AppLog.shared.clear()
+    static func clearLogs() -> AppLog.CleanupResult {
+        AppLog.shared.clear(additionalLogFiles: [AppPaths.legacyLogFile])
     }
 
-    /// Clear caches (everything under AppPaths.caches) + the MLX GPU buffer pool.
-    /// Returns bytes freed on disk plus the item names that could NOT be deleted (each is
-    /// AppLog.error'd) — the UI must not report a clean clear over a locked/undeletable item.
+    /// Clear current and legacy app-owned caches; the caller flushes the MLX GPU pool.
+    /// Returns bytes freed and failure categories, never generation filenames or paths.
     static func clearCaches() -> (freed: Int64, failures: [String]) {
-        let fm = FileManager.default
-        var freed: Int64 = 0
-        var failures: [String] = []
-        if let items = try? fm.contentsOfDirectory(at: AppPaths.caches, includingPropertiesForKeys: nil) {
-            for item in items {
-                let sz = directorySize(item)
-                // Count bytes as freed ONLY when the remove actually succeeds — a locked/undeletable
-                // file must not be reported as reclaimed (matches clearLogs' honest accounting).
-                do { try fm.removeItem(at: item); freed += sz }
-                catch {
-                    AppLog.error("Clear caches: couldn't delete \(item.lastPathComponent): \(error.localizedDescription)")
-                    failures.append(item.lastPathComponent)
-                }
+        ExternalModelValidation.evictCachedManifests()   // in-memory model folder manifests
+        let protectors = modelProtectors(in: [AppPaths.appSupport, AppPaths.legacySupport])
+        var result: (freed: Int64, failures: [String]) = GenerationThumbnailCache.clear {
+            var freed: Int64 = 0, failures: [String] = []
+            for root in AppPaths.maintenanceCacheRoots {
+                let cleared = OwnedCacheCleanup.clear(in: root,
+                    protects: { url in protectors.contains { $0.protects(url) } },
+                    remove: { try ExternalModelStore.shared.removeManagedItem(at: $0) })
+                freed += cleared.freed
+                failures += cleared.failures
             }
+            return (freed, failures)
         }
-        return (freed, failures)   // NB: the MLX pool is flushed separately via clearMLXPool(), re-gated on idle.
+        do { try CustomRecipePreviewCleanup.removeOrphans() }
+        catch { result.failures.append("card preview cleanup") }
+        if !result.failures.isEmpty { AppLog.error("Cache cleanup incomplete") }
+        return result
     }
 
     /// Flush the MLX GPU buffer pool. Kept OUT of clearCaches()/removeAllData() (which run their
@@ -38,130 +36,165 @@ enum MaintenanceService {
     /// pool while a generation is in flight could corrupt its GPU buffers (a TOCTOU race).
     static func clearMLXPool() { Memory.clearCache() }
 
-    // MARK: Hugging Face cache (scoped to THIS app's entries)
-
-    /// The SHARED Hugging Face cache root — the hf CLI, Python tools and other MLX apps store
-    /// their downloads here too, so the app must NEVER wipe this tree wholesale (it used to,
-    /// costing other apps their multi-GB caches).
-    static var hfCacheRoot: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".cache/huggingface", isDirectory: true)
-    }
-
-    /// Every HuggingFace repo id this app can EVER pull, enumerated from the engine's own
-    /// registries (Flux transformers, the shared VAE, Mistral + Qwen3 / Qwen3-VL / Qwen3.5
-    /// encoders/VLMs) — so a new engine variant is covered automatically, with no string list
-    /// here to drift. These are the only `hub/models--…` entries we may delete.
-    static func appHubRepoIds() -> Set<String> {
-        var ids = Set<String>()
-        ids.formUnion(ModelRegistry.TransformerVariant.allCases.map(\.huggingFaceRepo))
-        ids.formUnion(ModelRegistry.TextEncoderVariant.allCases.map(\.huggingFaceRepo))
-        ids.formUnion(ModelRegistry.VAEVariant.allCases.map(\.huggingFaceRepo))
-        ids.formUnion(Qwen3Variant.allCases.map(\.repoId))
-        ids.formUnion(Qwen3VLVariant.allCases.map(\.repoId))
-        ids.formUnion(Qwen35Variant.allCases.map(\.repoId))
-        return ids
-    }
-
-    /// THIS app's existing entries in the shared cache: `hub/models--{org}--{repo}` (the
-    /// huggingface_hub layout the engine's HubApi/HubCache writes) plus the matching
-    /// `hub/.locks/…` dir, for each known repo id. Anything we can't positively attribute to
-    /// this app — other tools' models, the CLI token, xet chunk caches — is left in place;
-    /// the user-facing copy says "this app's entries" accordingly.
-    static func appHFCacheEntryURLs() -> [URL] {
-        let fm = FileManager.default
-        let hub = hfCacheRoot.appendingPathComponent("hub", isDirectory: true)
-        var out: [URL] = []
-        for repo in appHubRepoIds().sorted() {   // sorted → deterministic logs
-            let entry = "models--" + repo.replacingOccurrences(of: "/", with: "--")
-            for url in [hub.appendingPathComponent(entry, isDirectory: true),
-                        hub.appendingPathComponent(".locks", isDirectory: true)
-                           .appendingPathComponent(entry, isDirectory: true)]
-            where fm.fileExists(atPath: url.path) {
-                out.append(url)
-            }
-        }
-        return out
-    }
-
-    /// Total bytes of this app's HF-cache entries — drives the Models tab storage row
-    /// (which therefore counts ONLY what "Clear" would actually delete).
-    static func appHFCacheBytes() -> Int64 {
-        appHFCacheEntryURLs().reduce(Int64(0)) { $0 + directorySize($1) }
-    }
-
-    /// Delete this app's HF-cache entries (and nothing else in the shared tree).
-    /// Returns bytes actually freed + the paths that couldn't be deleted (each logged).
-    static func clearAppHFCacheEntries() -> (freed: Int64, failures: [String]) {
-        let fm = FileManager.default
-        var freed: Int64 = 0
-        var failures: [String] = []
-        for url in appHFCacheEntryURLs() {
-            let sz = directorySize(url)
-            do { try fm.removeItem(at: url); freed += sz }
-            catch {
-                AppLog.error("HF cache: couldn't delete \(url.path): \(error.localizedDescription)")
-                failures.append(url.path)
-            }
-        }
-        return (freed, failures)
-    }
-
     // MARK: Remove all data
 
     /// Outcome of `removeAllData()` — honest accounting behind the "nothing is left behind"
-    /// claim: bytes actually freed, plus every target that could NOT be deleted (each one was
-    /// AppLog.error'd with its underlying error) so the UI can say so instead of lying.
+    /// claim: bytes actually freed, plus failed target categories without sensitive paths.
     struct RemovalReport: Sendable {
         var freed: Int64 = 0
         var failures: [String] = []
+        /// Where linked app folders point. Their files were not deleted.
+        var linkedLocations: [URL] = []
+        /// A link was left in place (top level, or inside a folder that was not removed),
+        /// so the app finds those files again.
+        var keptLinks = false
+        /// Folders whose walk for links could not be completed; files may remain behind them.
+        var uncheckedFolders: [URL] = []
     }
 
-    /// Nuke EVERY trace of the app's data on disk — models + encoders, gallery images, LoRAs,
-    /// presets, caches, logs, AND this app's own entries in the shared HuggingFace download
-    /// cache (scoped by repo id — ~/.cache/huggingface is shared with other HF tools on this
-    /// Mac, whose files are deliberately left alone). For the user to run BEFORE trashing the
-    /// .app, since macOS can't clean a trashed app's files. Returns bytes freed plus the
-    /// targets that couldn't be deleted, so the caller can report a partial wipe honestly.
+    /// Links anywhere inside `root` whose target lies outside it (dangling ones included),
+    /// with their depth, found without following any link. A link that stays inside the tree,
+    /// such as a cache's snapshot entry pointing to its blob, is removed with the tree.
+    private static func outsideLinks(in root: URL) -> (links: [(depth: Int, target: URL)], complete: Bool) {
+        let bases = Set([root.path, root.standardizedFileURL.path, root.resolvingSymlinksInPath().path].flatMap { [$0, "/private" + $0] })
+        func isInside(_ path: String) -> Bool { bases.contains { path == $0 || path.hasPrefix($0 + "/") } }
+        // A file target (a journal) holds no links; only folders are walked.
+        guard (try? FileManager.default.attributesOfItem(atPath: root.path)[.type]) as? FileAttributeType == .typeDirectory else {
+            return ([], true)
+        }
+        var complete = true
+        guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [],
+                                                          errorHandler: { _, _ in complete = false; return true }) else {
+            return ([], false)
+        }
+        var found: [(depth: Int, target: URL)] = []
+        for case let entry as URL in walker {
+            guard (try? entry.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true,
+                  let target = linkTarget(entry), !isInside(target.path) else { continue }
+            found.append((walker.level, target))
+        }
+        return (found, complete)
+    }
+
+    /// Where a link at this path points, read without following it; nil for anything else.
+    /// The target is worked out from the link text alone (joined with the link's folder,
+    /// "." and ".." removed), so a link to a stale network path cannot block the walk.
+    private static func linkTarget(_ url: URL) -> URL? {
+        guard let text = try? FileManager.default.destinationOfSymbolicLink(atPath: url.path) else { return nil }
+        let joined = text.hasPrefix("/") ? text : url.deletingLastPathComponent().path + "/" + text
+        var parts: [Substring] = []
+        for part in joined.split(separator: "/") {
+            if part == "." { continue }
+            if part == ".." { _ = parts.popLast(); continue }
+            parts.append(part)
+        }
+        return URL(fileURLWithPath: "/" + parts.joined(separator: "/"), isDirectory: false)
+    }
+
+    /// Remove current and legacy libraries, retained migration copies, caches, logs and
+    /// preferences. Shared download caches and external originals remain protected.
+    /// Returns failure categories so a partial removal cannot be mistaken for completion.
     static func removeAllData() -> RemovalReport {
         let fm = FileManager.default
-        let lib = fm.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-        let bid = "com.personal.typhoonminigen"
-        var targets: [URL] = [
-            AppPaths.appSupport,                                        // Models, Images, LoRAs, generations.json, presets
-            AppPaths.caches,                                            // thumbnails
-            lib.appendingPathComponent("Logs/Typhoonminigen", isDirectory: true),
-            lib.appendingPathComponent("Caches/\(bid)", isDirectory: true),
-            lib.appendingPathComponent("HTTPStorages/\(bid)", isDirectory: true),
-        ]
-        // Scoped, NOT the whole ~/.cache/huggingface — other apps share that tree.
-        targets += appHFCacheEntryURLs()
         var report = RemovalReport()
+        var lifecycleLeases: [StorageFileLock] = []
+        defer { lifecycleLeases.forEach { $0.unlock() } }
+        do {
+            for root in [AppPaths.appSupport, AppPaths.legacySupport] {
+                lifecycleLeases.append(try DataMigration.lifecycleLease(for: root))
+            }
+        } catch { report.failures.append("migration coordination"); return report }
+        // This marker must survive even when only a legacy library exists. If it cannot
+        // be written, do not begin a wipe that an old-root import could undo at relaunch.
+        do {
+            try fm.createDirectory(at: AppPaths.appSupport.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try DataMigration.markExplicitReset(AppPaths.appSupport)
+        } catch { report.failures.append("reset protection"); return report }
+
+        var targets = [AppPaths.appSupport, AppPaths.legacySupport, AppPaths.logs, AppPaths.legacyLogs]
+            + AppPaths.maintenanceCacheRoots + AppPaths.maintenanceHTTPRoots
+        var libraryRoots = [AppPaths.appSupport, AppPaths.legacySupport]
+        for root in [AppPaths.appSupport, AppPaths.legacySupport] {
+            do {
+                let retained = try DataMigration.removalTargets(for: root)
+                targets += retained
+                libraryRoots += retained.filter { $0.pathExtension != "json" }
+            } catch { report.failures.append("retained library enumeration") }
+        }
+        let protectors = modelProtectors(in: libraryRoots)
+        // Snapshot protection BEFORE any registry is removed. A later target must not
+        // become unprotected just because its owning legacy registry was deleted first.
+        let protected = Set(targets.filter { url in
+            protectors.contains { $0.protects(url, includingOwnedModels: true) }
+        }.map(\.standardizedFileURL.path))
+        // A linked log folder keeps its files because the app never deletes through a link.
+        // Logs written by older builds can contain prompts; the loop below names that
+        // location as not deleted so the user can remove it in Finder.
+        let linkedLogs = Set([AppPaths.logs, AppPaths.legacyLogs].filter { linkTarget($0) != nil }.map(\.standardizedFileURL.path))
+        let logs = AppLog.shared.prepareForRemoval(additionalLogFiles: [AppPaths.legacyLogFile], linkedFolders: linkedLogs)
+        report.freed += logs.freed
+        if logs.failures > 0 { report.failures.append("log cleanup") }
         var seen = Set<String>()
+        var links: [(depth: Int, target: URL)] = []
         for url in targets where seen.insert(url.standardizedFileURL.path).inserted {
+            // Never follow a link to delete: the files at a linked app folder's target
+            // stay, and the result names that location instead of claiming success. The
+            // link is tested first, so one to a disk that is not attached is named too.
+            if let target = linkTarget(url) {
+                links.append((0, target))
+                report.keptLinks = true
+                continue
+            }
             guard fm.fileExists(atPath: url.path) else { continue }
+            // Removing a folder removes a link inside it only as an entry, at any depth
+            // (Images, Training/Workshops, …); the files at its target stay and are named.
+            let inside = outsideLinks(in: url)
+            links += inside.links
+            if !inside.complete { report.uncheckedFolders.append(url) }
+            guard !protected.contains(url.standardizedFileURL.path) else {
+                report.failures.append("protected app data")
+                // The folder stays, so do its links: the app uses those files again.
+                if !inside.links.isEmpty { report.keptLinks = true }
+                continue
+            }
             let sz = directorySize(url)
-            // Count bytes only when the remove actually succeeds — don't bill a tree as "freed"
-            // (and claim "nothing is left behind") if the delete failed. The failure is logged
-            // AND returned: the System tab tells the user "N items couldn't be deleted — see
-            // the log", and this error line is that log entry.
-            do { try fm.removeItem(at: url); report.freed += sz }
+            // Count bytes only on success; failure categories stay in the result, not a newly
+            // recreated log. Detailed filesystem errors can contain generation filenames.
+            do {
+                try ExternalModelStore.shared.removeManagedItem(at: url, includingOwnedModels: true)
+                report.freed += sz
+            }
             catch {
-                AppLog.error("Remove all data: couldn't delete \(url.path): \(error.localizedDescription)")
-                report.failures.append(url.path)
+                report.failures.append("app data removal")
+                // A failed removal can leave the folder and its links in place.
+                if !inside.links.isEmpty { report.keptLinks = true }
             }
         }
+        // Shallowest first, so the locations the user is most likely to know come first; then
+        // by path, so the message does not depend on the file system's directory order.
+        report.linkedLocations = links.sorted { ($0.depth, $0.target.path) < ($1.depth, $1.target.path) }.map(\.target)
         // The Keychain HF token + ALL the app's UserDefaults are NOT files — they survive a disk
-        // wipe, so "Remove all data" (sold as a clean uninstall: "nothing is left behind") must
-        // clear the secret credential AND every stored setting/flag, not just the legacy token key.
-        HFToken.delete()
-        // Clear the WHOLE settings domain. Fall back to the hardcoded bundle id when
-        // Bundle.main.bundleIdentifier is nil (a non-bundled `swift run` dev binary) so even a dev
-        // run wipes everything, not just the legacy token key.
-        UserDefaults.standard.removePersistentDomain(forName: Bundle.main.bundleIdentifier ?? bid)
+        // wipe, so "Remove all data" (a clean uninstall: "nothing is left behind") must
+        // clear the secret credential AND every stored setting/flag.
+        if !HFToken.delete() { report.failures.append("Hugging Face credential") }
+        // Clear both complete settings domains, including their in-process dictionaries.
+        if !AppRuntime.resetPreferences() { report.failures.append("preferences cleanup") }
         // No Memory.clearCache() here: the caller (SystemViewModel.removeAllData) already unloaded the
         // model via engine.freeMemory(), which flushed the pool while holding the engine actor.
         return report
+    }
+
+    private static func modelProtectors(in roots: [URL]) -> [ExternalModelStore] {
+        let fm = FileManager.default
+        var stores = [ExternalModelStore.shared]
+        var seen = Set([AppPaths.appSupport.standardizedFileURL.path])
+        for root in roots where seen.insert(root.standardizedFileURL.path).inserted {
+            // Never follow a substituted legacy root into another application's data.
+            guard (try? fm.attributesOfItem(atPath: root.path)[.type]) as? FileAttributeType == .typeDirectory else { continue }
+            stores.append(ExternalModelStore(modelsRoot: root.appendingPathComponent("Models", isDirectory: true),
+                index: root.appendingPathComponent("external-models.json"), forbiddenRoots: []))
+        }
+        return stores
     }
 
     // MARK: Launch temp-residue sweep
@@ -174,12 +207,10 @@ enum MaintenanceService {
     private static let stagingMaxAge: TimeInterval = 14 * 24 * 60 * 60   // 14 days
 
     /// Sweep crash/quit residue that NO other code path cleans (run at launch, when none of
-    /// the producers can be mid-write — mirrors the CFNetworkDownload sweep in
-    /// TyphoonminigenApp.applicationDidFinishLaunching):
+    /// the producers can be mid-write):
     ///  • `LoRAs/.import-<UUID>.tmp`  — LoRAStore.importLoRA's copy-then-swap temp
     ///  • `LoRAs/.tmp-<UUID>-…`       — SafetensorsInspector.saveViaTemp bake/merge temps
-    ///  • `Training/Runs/smoke`       — TrainingService.smokeRun's throwaway dir (deleted on
-    ///    every normal exit; only a crash/force-quit strands it — can be GBs of latents)
+    ///  • `Training/Runs/smoke`       — a stranded throwaway training dir (can be GBs of latents)
     ///  • `LoRAs/.url-import/*`       — URL-import staging: stale-empty dirs, plus dirs whose
     ///    newest content is older than the resume-retention window
     /// All of these are dot-prefixed / internal, so they're invisible in the app AND in Finder.
@@ -212,9 +243,18 @@ enum MaintenanceService {
         }
 
         func remove(_ url: URL) {
+            guard (try? StoredPath.child(url.lastPathComponent, in: url.deletingLastPathComponent())) != nil,
+                  !ExternalModelStore.shared.protects(url) else { return }
             let sz = directorySize(url)
-            do { try fm.removeItem(at: url); freed += sz } catch { /* in use or gone — leave it */ }
+            do { try ExternalModelStore.shared.removeManagedItem(at: url); freed += sz } catch { /* in use or gone — leave it */ }
         }
+
+        // Reject redirected roots before enumerating. A folder name does not confer ownership
+        // over a symlink target belonging to another program.
+        guard [AppPaths.loras, AppPaths.trainingRunsDir].allSatisfy({ root in
+            guard let attrs = try? fm.attributesOfItem(atPath: root.path) else { return true }
+            return attrs[.type] as? FileAttributeType == .typeDirectory
+        }) else { return }
 
         // LoRA-folder crash temps. Both patterns are dot-prefixed → LoRAStore.discover never
         // sees them, so without this they'd sit there forever.
@@ -228,8 +268,7 @@ enum MaintenanceService {
             }
         }
 
-        // Stranded smoke-run dir. Age-gated like the rest for consistency (nothing can be
-        // smoke-running seconds after launch, but the stat is cheap and the rule is uniform).
+        // Stranded `smoke` training dir. Age-gated like the rest so the rule stays uniform.
         let smoke = AppPaths.trainingRunsDir.appendingPathComponent("smoke", isDirectory: true)
         if fm.fileExists(atPath: smoke.path), isOlder(smoke, than: crashTempMaxAge) {
             remove(smoke)
@@ -239,37 +278,26 @@ enum MaintenanceService {
         // short age anyway, in case a sweep ever runs concurrently with a starting download);
         // a dir with content survives until its newest `.part` write is past retention.
         let staging = AppPaths.loras.appendingPathComponent(".url-import", isDirectory: true)
-        if let dirs = try? fm.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil) {
+        // attributesOfItem does not follow links: a linked staging root is never entered.
+        if (try? fm.attributesOfItem(atPath: staging.path))?[.type] as? FileAttributeType == .typeDirectory,
+           let dirs = try? fm.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil) {
             for dir in dirs {
                 guard (try? fm.attributesOfItem(atPath: dir.path))?[.type] as? FileAttributeType == .typeDirectory
                 else { continue }
                 let isEmpty = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? ["…"]).isEmpty
-                if isOlder(dir, than: isEmpty ? crashTempMaxAge : stagingMaxAge) {
+                if isEmpty {
+                    // rmdir(2) refuses a folder a starting download filled after the check.
+                    if isOlder(dir, than: crashTempMaxAge) { _ = rmdir(dir.path) }
+                } else if isOlder(dir, than: stagingMaxAge) {
                     remove(dir)
                 }
             }
-            // Drop the empty root too — frees ~nothing, so it isn't counted.
-            if ((try? fm.contentsOfDirectory(atPath: staging.path)) ?? ["…"]).isEmpty {
-                try? fm.removeItem(at: staging)
-            }
+            // Drop the empty root too — frees ~nothing, so it isn't counted. Non-recursive.
+            _ = rmdir(staging.path)
         }
 
-        if freed > 0 { AppLog.info("Removed stale temp residue: \(ByteFormat.string(freed))") }
+        if freed > 0 { AppLog.info("Removed stale temp residue") }
     }
 
-    private static func directorySize(_ url: URL) -> Int64 {
-        let fm = FileManager.default
-        var total: Int64 = 0
-        if let en = fm.enumerator(at: url, includingPropertiesForKeys: [.totalFileAllocatedSizeKey]) {
-            for case let f as URL in en {
-                let sz = (try? f.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0
-                total += Int64(sz)
-            }
-        }
-        if total == 0 {
-            let sz = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            total += Int64(sz)
-        }
-        return total
-    }
+    private static func directorySize(_ url: URL) -> Int64 { OwnedCacheCleanup.size(url) }
 }

@@ -20,24 +20,36 @@ enum PNGMetadata {
         model: String,
         quality: String? = nil,
         loras: [(name: String, scale: Float)],
-        appVersion: String
+        appVersion: String,
+        characterSheetLayout: String? = nil,
+        characterSheetSubject: String? = nil,
+        replayJSON: String? = nil
     ) -> String {
         var tail = "Steps: \(steps)"
+        if let replayJSON, replayJSON.utf8.count <= 500_000 {
+            tail += ", Typhoon recipe: \(Data(replayJSON.utf8).base64EncodedString())"
+        }
         tail += ", CFG scale: \(String(format: "%.1f", guidance))"
         tail += ", Seed: \(seed)"
         tail += ", Size: \(width)x\(height)"
         tail += ", Model: \(model)"
         // Quality rung (QualityPreset.rawValue): it selects the transformer/encoder QUANT, so a
-        // same-seed restore without it renders a DIFFERENT image. Optional + defaulted — old
-        // call sites keep compiling, foreign A1111 readers just ignore the unknown key, and old
-        // PNGs without it restore with the tier default on the read side.
+        // same-seed restore without it renders a DIFFERENT image. Optional: foreign A1111
+        // readers ignore the unknown key, and PNGs without it restore with the tier default
+        // on the read side.
         if let quality, !quality.isEmpty { tail += ", Quality: \(quality)" }
+        if let layout = characterSheetLayout, let subject = characterSheetSubject,
+           layout.utf8.count < 64, layout.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) {
+            // Base64 keeps commas/newlines in the editable subject out of the A1111
+            // key/value grammar. The main prompt remains readable by foreign apps.
+            tail += ", Character sheet: \(layout), Sheet subject: \(Data(subject.utf8).base64EncodedString())"
+        }
         if !loras.isEmpty {
             // Quoted because adapter file names may contain commas; quotes/backslashes in
             // a name are escaped; entries join with " / " — a slash can never appear
             // inside a macOS file name, so the separator is unambiguous. The LAST " @ "
             // splits name/scale (names may themselves contain " @ ").
-            let list = loras.map { "\(escape($0.name)) @ \(String(format: "%.2f", $0.scale))" }
+            let list = loras.map { "\(escape($0.name)) @ \($0.scale)" }
                 .joined(separator: " / ")
             tail += ", Lora: \"\(list)\""
         }
@@ -57,7 +69,7 @@ enum PNGMetadata {
     /// returned unchanged — the caller still writes a valid image, just without a recipe.
     static func embed(parameters: String, into raw: Data) -> Data {
         let data = raw.startIndex == 0 ? raw : Data(raw)   // offsets below are 0-based
-        guard data.count >= 8, data.prefix(8) == signature else { return data }
+        guard data.count >= 20, data.prefix(8) == signature, parameters.utf8.count <= maxParametersBytes else { return data }
         let ihdrLen = Int(readUInt32(data, at: 8))
         let insertAt = 8 + 4 + 4 + ihdrLen + 4   // signature + IHDR(len+type+data+crc)
         guard ihdrLen >= 0, insertAt <= data.count else { return data }
@@ -70,7 +82,9 @@ enum PNGMetadata {
         var payload = Data(keyword.utf8)
         payload.append(0)
         let chunkType: String
-        if let latin1 = parameters.data(using: .isoLatin1) {
+        if let latin1 = parameters.data(using: .isoLatin1),
+           let roundTrip = String(data: latin1, encoding: .isoLatin1),
+           Data(roundTrip.utf8) == Data(parameters.utf8) {
             chunkType = "tEXt"
             payload.append(latin1)
         } else {
@@ -117,6 +131,56 @@ enum PNGMetadata {
         return nil
     }
 
+    enum RewriteFailure: Error { case malformedPNG, oversizedParameters }
+
+    /// Rewrite every supported parameters chunk without decoding/re-encoding the
+    /// image. IDAT, colour profiles and unknown chunks remain byte-for-byte intact.
+    /// nil means no change, so callers need not compare whole multi-megabyte files.
+    static func rewritingParameters(in raw: Data, transform: (String) throws -> String?) throws -> Data? {
+        let data = raw.startIndex == 0 ? raw : Data(raw)
+        guard data.count >= 8, data.prefix(8) == signature else { return nil }
+        var pos = 8, output: Data?
+        var ended = false
+        while pos + 12 <= data.count {
+            let len = Int(readUInt32(data, at: pos))
+            guard len <= data.count - pos - 12 else {
+                if output != nil { throw RewriteFailure.malformedPNG }
+                return nil // An unrelated quarantined/corrupt image is not a recipe link.
+            }
+            let end = pos + 12 + len
+            let type = String(decoding: data.subdata(in: pos + 4 ..< pos + 8), as: UTF8.self)
+            var replacement: Data?
+            if type == "tEXt" || type == "iTXt", len <= maxParametersBytes {
+                let payload = data.subdata(in: pos + 8 ..< pos + 8 + len)
+                if let text = decodeTextChunk(type: type, payload: payload), let next = try transform(text), next != text {
+                    guard next.utf8.count <= maxParametersBytes else { throw RewriteFailure.oversizedParameters }
+                    // Existing Latin-1 stays Latin-1; a JSON/base64 field replacement
+                    // cannot introduce new non-Latin characters into that text.
+                    let encoding: String.Encoding = type == "tEXt" ? .isoLatin1 : .utf8
+                    guard let body = next.data(using: encoding), let oldBody = text.data(using: encoding),
+                          payload.count >= oldBody.count else { throw RewriteFailure.malformedPNG }
+                    let prefix = payload.prefix(payload.count - oldBody.count)
+                    let rewritten = Data(type.utf8) + prefix + body
+                    replacement = uint32BE(UInt32(prefix.count + body.count)) + rewritten + uint32BE(crc32(rewritten))
+                }
+            }
+            if let replacement {
+                if output == nil { output = data.subdata(in: 0 ..< pos) }
+                output?.append(replacement)
+            } else if output != nil { output?.append(data.subdata(in: pos ..< end)) }
+            pos = end
+            if type == "IEND" { ended = true; break }
+        }
+        guard ended else {
+            if output != nil { throw RewriteFailure.malformedPNG }
+            return nil
+        }
+        // Preserve any existing trailing bytes too; this operation owns recipe
+        // fields, not unrelated payload or file normalization.
+        if output != nil, pos < data.count { output?.append(data.subdata(in: pos ..< data.count)) }
+        return output
+    }
+
     /// Keyword-matched text of one tEXt/iTXt payload (iTXt only when uncompressed).
     private static func decodeTextChunk(type: String, payload: Data) -> String? {
         guard let zero = payload.firstIndex(of: 0) else { return nil }
@@ -135,13 +199,16 @@ enum PNGMetadata {
         }
         guard textStart <= payload.endIndex else { return nil }
         let body = payload.subdata(in: textStart ..< payload.endIndex)
-        return String(data: body, encoding: .utf8) ?? String(data: body, encoding: .isoLatin1)
+        return String(data: body, encoding: type == "tEXt" ? .isoLatin1 : .utf8)
     }
 
     // MARK: - Parsing a recipe back out
 
     struct Recipe {
         var prompt = ""
+        var replayJSON: String? = nil
+        var replayWasPresent = false
+        var replayMalformed = false
         var seed: UInt64? = nil
         var steps: Int? = nil
         var guidance: Float? = nil
@@ -151,6 +218,8 @@ enum PNGMetadata {
         var quality: String? = nil   // QualityPreset.rawValue from our "Quality:" key; nil = old/foreign PNG
         var loras: [(name: String, scale: Float)] = []
         var hadNegativePrompt = false   // foreign A1111 files; Klein has no negative prompt
+        var characterSheetLayout: String? = nil
+        var characterSheetSubject: String? = nil
     }
 
     static func recipe(from parameters: String) -> Recipe {
@@ -166,11 +235,15 @@ enum PNGMetadata {
 
         let promptEnd = [negIdx, paramsIdx].compactMap { $0 }.min() ?? lines.count
         recipe.prompt = lines[0 ..< promptEnd].joined(separator: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard let paramsIdx else { return recipe }
 
         for (key, value) in keyValues(lines[paramsIdx]) {
             switch key.lowercased() {
+            case "typhoon recipe":
+                if recipe.replayWasPresent { recipe.replayMalformed = true }
+                recipe.replayWasPresent = true
+                recipe.replayJSON = Data(base64Encoded: value).flatMap { String(data: $0, encoding: .utf8) }
+                if recipe.replayJSON == nil { recipe.replayMalformed = true }
             case "seed":
                 recipe.seed = UInt64(value)
             case "steps":
@@ -189,6 +262,13 @@ enum PNGMetadata {
                 // Validated against the tier's rungs on the apply side (a foreign/tampered
                 // value must fall back to the tier default, never crash a picker).
                 recipe.quality = value
+            case "character sheet":
+                recipe.characterSheetLayout = value
+            case "sheet subject":
+                if value.utf8.count < maxParametersBytes,
+                   let data = Data(base64Encoded: value), let subject = String(data: data, encoding: .utf8) {
+                    recipe.characterSheetSubject = subject
+                }
             case "lora":
                 var list = value
                 if list.hasPrefix("\""), list.hasSuffix("\""), list.count >= 2 {

@@ -19,7 +19,7 @@ fail=0
 err() { echo "❌ FUSE BROKEN: $1"; fail=1; }
 ok()  { echo "✅ $1"; }
 
-# ── Fuse 1: ModelTier exposes ONLY the two Klein tiers (no .dev) ─────────────
+# Fuse 1: ModelTier exposes ONLY the two Klein tiers (no .dev).
 tiers=$(grep -E '^\s*case [a-zA-Z0-9]+$' "$SRC/Models/ModelTier.swift" | awk '{print $2}' | sort | tr '\n' ' ')
 if [ "$tiers" = "klein4B klein9B " ]; then
     ok "ModelTier cases = klein4B + klein9B only"
@@ -27,15 +27,15 @@ else
     err "ModelTier enum cases changed: '$tiers' (expected exactly: klein4B klein9B)"
 fi
 
-# ── Fuse 1b: the pipeline is always constructed with an explicit model ───────
-# (Flux2Pipeline() DEFAULTS to .dev — an argless init would silently pick Mistral.)
+# Fuse 1b: the pipeline is always constructed with an explicit model.
+# Flux2Pipeline() defaults to .dev, so an argless init would silently pick Mistral.
 if grep -q 'model: tier.flux2Model' "$SRC/Services/FluxEngine.swift"; then
     ok "Flux2Pipeline gets an explicit model: (engine default is .dev)"
 else
     err "FluxEngine no longer passes 'model: tier.flux2Model' to Flux2Pipeline"
 fi
 
-# ── Fuse 2: interpretImagePaths is a nil literal at every engine call ────────
+# Fuse 2: interpretImagePaths is a nil literal at every engine call.
 bad=$(grep -n 'interpretImagePaths:' "$SRC/Services/FluxEngine.swift" | grep -v 'interpretImagePaths: nil')
 if [ -z "$bad" ]; then
     n=$(grep -c 'interpretImagePaths: nil' "$SRC/Services/FluxEngine.swift")
@@ -47,7 +47,7 @@ if [ -z "$bad" ]; then
 else
     err "non-nil interpretImagePaths in FluxEngine: $bad"
 fi
-# ...and the field must not exist anywhere else in the app (deleted in v0.30).
+# The field must not appear anywhere else in the app.
 stray=$(grep -rn 'interpretImagePaths' "$SRC" --include='*.swift' | grep -v 'Services/FluxEngine.swift')
 if [ -z "$stray" ]; then
     ok "no interpretImagePaths outside FluxEngine"
@@ -55,16 +55,17 @@ else
     err "interpretImagePaths leaked outside FluxEngine: $stray"
 fi
 
-# ── Fuse 3: upsample is impossible with references (both layers) ─────────────
-if grep -q 'if !referenceImages.isEmpty { req.upsamplePrompt = false }' "$SRC/Services/FluxEngine.swift"; then
+# Fuse 3: upsample is impossible with references (both layers).
+if grep -q 'if referenceCount > 0 { req.upsamplePrompt = false }' "$SRC/Services/FluxEngine.swift" \
+   && grep -q 'admittedRequest(req, referenceCount: referenceImages.count' "$SRC/Services/FluxEngine.swift"; then
     ok "FluxEngine forces upsamplePrompt=false when references are present"
 else
-    err "FluxEngine guard 'if !referenceImages.isEmpty { req.upsamplePrompt = false }' missing"
+    err "FluxEngine guard 'if referenceCount > 0 { req.upsamplePrompt = false }' (applied through admittedRequest) missing"
 fi
-# isOverride = a Library-scene enqueue, which is T2I by construction (its request carries NO
-# references) — the FORM's leftover refs must not veto its Enhance. The canvas I2I path still
-# hard-ANDs references.isEmpty, and FluxEngine's own force-off above is the second layer.
-if grep -q 'upsamplePrompt: upsamplePrompt && (isOverride || references.isEmpty)' "$SRC/ViewModels/GenerateViewModel.swift"; then
+# isOverride marks a Library-scene enqueue, which is T2I by construction (its request carries no
+# references), so the form's leftover references must not veto its Enhance. The canvas I2I path
+# still requires references.isEmpty, and FluxEngine's force-off above is the second layer.
+if grep -q 'upsamplePrompt: upsamplePrompt && !exactReplay && (isOverride || references.isEmpty)' "$SRC/ViewModels/GenerateViewModel.swift"; then
     ok "GenerateViewModel sends upsample only when the request itself has no references"
 else
     err "GenerateViewModel guard 'upsamplePrompt && (isOverride || references.isEmpty)' missing"
